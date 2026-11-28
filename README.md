@@ -292,7 +292,7 @@ request. `SSEHub` has no server and takes its own `SSEHubOptions.Logger`.
 
 ## Request Bodies
 
-A request body is read only when a handler asks for it (v0.2.1+). Until then it stays on the
+A request body is read only when a handler asks for it (v0.3.0+). Until then it stays on the
 connection, so a request to an unknown path, or one a handler rejects on its headers, costs
 nothing for its body, however large.
 
@@ -398,7 +398,7 @@ proxies, so an entry a client forged ahead of them is never the answer.
 |--------------------------------|---------------|
 | `nil` (default) | loopback and private ranges (`127.0.0.0/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `fc00::/7`): nginx on the host, Docker, a VPC load balancer |
 | `rweb.NoTrustedProxies()` | none |
-| `rweb.TrustAllProxies()` | all: the leftmost `X-Forwarded-For` entry, as before v0.2.1 |
+| `rweb.TrustAllProxies()` | all: the leftmost `X-Forwarded-For` entry, as before v0.3.0 |
 | your own `[]netip.Prefix` | those, e.g. `append(rweb.DefaultTrustedProxies(), netip.MustParsePrefix("203.0.113.0/24"))` |
 
 ```go
@@ -498,7 +498,7 @@ defaults are chosen to be safe, and apply to `s.WebSocket` and `ctx.UpgradeWebSo
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `AllowedOrigins`, `CheckOrigin` | same origin | A browser handshake whose `Origin` host differs from the request's `Host` gets 403 (browsers send cookies cross-site and apply no CORS to WebSockets). Behind a trusted proxy that rewrites `Host`, the proxy's `X-Forwarded-Host` counts like `Host` (v0.2.1+). No `Origin` header (non-browser clients) is allowed. `AllowedOrigins` adds origins (`"*"` allows all); `CheckOrigin` replaces the check. |
+| `AllowedOrigins`, `CheckOrigin` | same origin | A browser handshake whose `Origin` host differs from the request's `Host` gets 403 (browsers send cookies cross-site and apply no CORS to WebSockets). Behind a trusted proxy that rewrites `Host`, the proxy's `X-Forwarded-Host` counts like `Host` (v0.3.0+). No `Origin` header (non-browser clients) is allowed. `AllowedOrigins` adds origins (`"*"` allows all); `CheckOrigin` replaces the check. |
 | `PingInterval` | 30 s (negative disables) | The server pings the peer; every frame received extends the read deadline to interval + `PongTimeout` (10 s), so a vanished peer makes `ReadMessage` fail instead of blocking forever. `ws.SetReadDeadline` still applies; the earlier deadline wins. |
 | `WriteTimeout` | 10 s (negative disables) | Each socket write must finish in time, so a peer that stops reading cannot block a writer forever. `ws.SetWriteDeadline` overrides it while set. |
 | `Subprotocols` | none | The first protocol the client offers that is listed is selected (`ws.Subprotocol()`); with no match, no `Sec-WebSocket-Protocol` is sent. |

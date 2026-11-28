@@ -1150,7 +1150,7 @@ func (s *Server) WebSocketWithOptions(path string, opts WSOptions, handler WebSo
 // If there is any prefix left after stripping, it is added to the leftmost of the target URL.
 // If there is a path specified in the target URL, it is appended after the stripped prefix.
 //
-// How a request goes through (v0.2.1+; see proxy.go for the details):
+// How a request goes through (v0.3.0+; see proxy.go for the details):
 //   - The upstream's status, headers and body go to the client as sent, a
 //     3xx included: redirects are not followed by the proxy. An absolute
 //     Location or Content-Location on the target's own host is mapped under
@@ -1565,7 +1565,7 @@ func (s *Server) setMethodProxyHandler(proxyPath string, hdlr func(ctx Context) 
 // directory by its absolute filesystem path, use StaticFilesAbs.
 //
 // The working directory is read once, when the route is registered: an
-// os.Chdir after that does not move the served directory (before v0.2.1 the
+// os.Chdir after that does not move the served directory (before v0.3.0 the
 // root was resolved against the working directory of each request). The
 // files themselves are still looked up per request, so files added, replaced
 // or removed in the directory are seen at once, as is a directory swapped in

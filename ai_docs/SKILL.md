@@ -77,7 +77,7 @@ if err := s.Run(); err != nil { // nil after a graceful shutdown
 }
 ```
 
-### Connection Limits and Timeouts (v0.2.1+)
+### Connection Limits and Timeouts (v0.3.0+)
 
 Every connection is bounded by default. For each option, **zero selects the
 default and a negative value disables it**.
@@ -117,7 +117,7 @@ A request refused before any handler runs (`400`, `408`, `413`, `417`, `431`,
 and reads and discards whatever the client still sends for up to 1 s, so a
 client caught mid-upload reads the `413` instead of a connection reset.
 
-### Graceful Shutdown (v0.2.1+)
+### Graceful Shutdown (v0.3.0+)
 
 `s.Run()` serves until SIGINT/SIGTERM, then shuts down gracefully and returns
 nil. It waits up to `ShutdownTimeout` for requests in progress (`WithShutdownTimeout`;
@@ -159,7 +159,7 @@ Shutdown that runs before Serve starts has nothing to stop.
 Tests: prefer `Serve` + `Shutdown` over sending SIGTERM to the test process —
 once no `Run` is listening, SIGTERM kills the process.
 
-### Strict Request Framing (v0.2.1+)
+### Strict Request Framing (v0.3.0+)
 
 Requests whose length two parsers could read differently (the basis of request
 smuggling behind a proxy) are refused and the connection closed:
@@ -194,7 +194,7 @@ the body (a `401`, an unknown path) never has its body sent; the connection clos
 after such a response. Any other `Expect` value gets `417` and a close. HTTP/1.0
 requests get no `100`.
 
-### Keep-Alive and `Connection: close` (v0.2.1+)
+### Keep-Alive and `Connection: close` (v0.3.0+)
 
 - HTTP/1.1 connections persist unless the request says `Connection: close`; the
   response then carries `Connection: close` and the server closes after it.
@@ -242,7 +242,7 @@ v0.2.0 and earlier did not decode them, so code that did must drop its own
 `url.PathUnescape`. A decoded value can contain `/` (from `%2F`) and `..`
 (from `%2e%2e`), so check it before building a file path from it.
 
-**One name per parameter position (v0.2.1+).** Routes of the same method that
+**One name per parameter position (v0.3.0+).** Routes of the same method that
 are the same up to a parameter share that parameter, so they must give it the
 same name. A clash panics when the route is registered, naming the route:
 
@@ -256,7 +256,7 @@ s.Delete("/users/:userId", deleteUser)     // ✓ other methods have their own r
 s.Get("/admin/:userId", adminUser)         // ✓ different static prefix, not shared
 ```
 
-Before v0.2.1 such a route registered silently and its handler got its value
+Before v0.3.0 such a route registered silently and its handler got its value
 under the earlier route's name (`Param("userId")` was `""`), so an app that
 upgrades and panics at startup had that bug already: rename the parameter to
 match.
@@ -270,7 +270,7 @@ s.Get("/greet/:name", handler)    // Matches /greet/john, /greet/mary
 s.Get("/greet/city", handler)     // Exact match takes priority for /greet/city
 ```
 
-### 404, 405 and 501 (v0.2.1+)
+### 404, 405 and 501 (v0.3.0+)
 
 A request whose path is routed, but not under its method, gets
 `405 Method Not Allowed` with an `Allow` header listing the methods that are
@@ -314,7 +314,7 @@ response. An error a hook returns goes to the error handler.
 HandlerRef), `:param` and `*wildcard` routes included, sorted by path then
 method; `s.ListRoutes()` prints the same as a table.
 
-### HEAD (v0.2.1+)
+### HEAD (v0.3.0+)
 
 A HEAD with no HEAD route is served by the GET handler: it runs as for GET
 (`ctx.Request().Method()` reports `"HEAD"`), and the response carries GET's
@@ -365,7 +365,7 @@ ctx.Redirect(302, "/new-location")
 ctx.NoContent()
 ```
 
-Response headers are checked as they are set (v0.2.1+), by `SetHeader`, `AddHeader` and
+Response headers are checked as they are set (v0.3.0+), by `SetHeader`, `AddHeader` and
 everything built on them (`Redirect`, `SetCookie`, `SendFileAs`, ...): CR, LF and NUL in a
 value are replaced with a space, so a value taken from the request cannot start a header line
 of its own, and a header whose name is not an RFC 9110 token (a space, `:`, non-ASCII, empty)
@@ -373,13 +373,13 @@ is dropped with a log line. `Header()` returns the value as it will be sent. Thi
 `ctx.Redirect(302, ctx.Request().QueryParam("to"))` safe as an open redirect; validate the
 target yourself.
 
-Response header names are case-insensitive (v0.2.1+): `Header("content-type")` finds
+Response header names are case-insensitive (v0.3.0+): `Header("content-type")` finds
 `Content-Type`, and `SetHeader("content-type", ...)` replaces the one `WriteJSON` set instead
 of sending a second line. `SetHeader` replaces every value under the name (including ones
 added with `AddHeader`, in any case) and the name is sent as spelled in the last `SetHeader`.
 `AddHeader` still appends, for headers that repeat, like `Set-Cookie`.
 
-The text helpers state UTF-8 (v0.2.1+): `WriteHTML`/`WriteHTMLBytes` and `rweb.HTML` send
+The text helpers state UTF-8 (v0.3.0+): `WriteHTML`/`WriteHTMLBytes` and `rweb.HTML` send
 `text/html; charset=utf-8`, `WriteText`/`WriteTextBytes` and `rweb.Text` send
 `text/plain; charset=utf-8`, and `rweb.CSS`, `rweb.JS` and `rweb.CSV` do the same for their
 types (constants `consts.MIMEHTMLUTF8`, `MIMETextPlainUTF8`, ...). The header outranks a
@@ -393,7 +393,7 @@ A 1xx, 204 or 304 response is sent as its status line and headers only: no
 wrote, or a pending `rweb.Stream`, is dropped (the stream is closed unread), and
 an SSE stream on such a status is not started.
 
-The server frames every body itself (v0.2.1+), so don't set `Content-Length` or
+The server frames every body itself (v0.3.0+), so don't set `Content-Length` or
 `Transfer-Encoding`: a copy you set is not sent, since a second framing header
 next to the server's makes the response ambiguous to a proxy in front. The
 length sent is always that of the body written (or the `rweb.Stream` size), and
@@ -401,7 +401,7 @@ a length you set that differs from it is logged as a warning. To send a body
 of unknown length, use `rweb.Stream(ctx, r, -1)`, which is chunked. The one
 place your `Content-Length` is used is a HEAD reply with no body (see HEAD).
 
-Every response carries a `Date` header (v0.2.1+; RFC 9110 requires one), unless
+Every response carries a `Date` header (v0.3.0+; RFC 9110 requires one), unless
 you set your own, which is then the only one sent. The status line always reads
 `HTTP/1.1 <code> <reason>`, with the reason from Go's `http.StatusText` for codes
 rweb's table lacks (`429 Too Many Requests`), and an empty reason after the space
@@ -552,7 +552,7 @@ ctx.DeleteCookie("name")
 value, err := ctx.GetCookieAndClear("flash")
 ```
 
-### Encrypted Cookies (v0.2.1+)
+### Encrypted Cookies (v0.3.0+)
 
 Set `CookieConfig.EncryptionKey` (16, 24 or 32 bytes: AES-128/192/256) and
 every cookie value is sealed with AES-GCM on `SetCookie`/`SetCookieWithOptions`
@@ -597,9 +597,9 @@ leading `/` does not change that: `"/assets/css"`, `"assets/css"` and `"./assets
 mean `./assets/css`, and `"/"` means the working directory itself. It cannot reach a
 directory outside the working directory.
 
-The working directory is read **once, when the route is registered** (v0.2.1+): an
+The working directory is read **once, when the route is registered** (v0.3.0+): an
 `os.Chdir` afterwards does not move the served directory. Register static routes after any
-`Chdir` the app does at startup. (Before v0.2.1 the root was resolved against the working
+`Chdir` the app does at startup. (Before v0.3.0 the root was resolved against the working
 directory at each request.) Files are still looked up per request, so changes in the
 directory, a directory swapped in by rename, or a moved `current -> releases/N` link are
 seen at once.
@@ -624,7 +624,7 @@ admin.StaticFilesAbs("/files/", "/var/lib/myapp/files", 2) // strips "admin" and
 ```
 
 Group middleware runs in front of `g.StaticFiles`, `g.StaticFilesAbs` and `g.Proxy`
-(v0.2.1+), as for any other group route, so files or an upstream mounted on an
+(v0.3.0+), as for any other group route, so files or an upstream mounted on an
 authenticated group are behind that authentication. Earlier versions registered these
 routes bare, without the group's middleware.
 
@@ -635,7 +635,7 @@ routes bare, without the group's middleware.
   appear, then are served with no restart.
 - Both methods apply global middleware, reject `..` (plain or percent-encoded) and NUL,
   and refuse directories (unless `StaticOptions.Index` is set, below).
-- Caching and ranges (v0.2.1+), shared with `SendFile`/`SendFileAs`: every file response
+- Caching and ranges (v0.3.0+), shared with `SendFile`/`SendFileAs`: every file response
   carries `ETag` (strong, from mod time and size), `Last-Modified` and
   `Accept-Ranges: bytes`. `If-None-Match` (ahead of `If-Modified-Since`) gives 304,
   `If-Match`/`If-Unmodified-Since` give 412, and a GET with one byte range
@@ -647,7 +647,7 @@ routes bare, without the group's middleware.
 - Types: an extension not in rweb's own table is looked up with `mime.TypeByExtension`
   (Go's table plus the system's `mime.types`) before falling back to an
   `application/octet-stream` download, so the answer can differ between machines.
-- Download names are encoded properly (v0.2.1+): `attachment; filename="Q3 report.zip"`,
+- Download names are encoded properly (v0.3.0+): `attachment; filename="Q3 report.zip"`,
   and a non-ASCII name also as `filename*=utf-8''...`. `x-filename` is
   `encodeURIComponent`-style (`%20` for a space, not `+`).
 - Files are streamed from disk, not read into memory (`sendfile` on plain TCP), and a HEAD
@@ -666,13 +666,13 @@ s := rweb.NewServer(rweb.ServerOptions{Address: ":8080", StaticContainSymlinks: 
 // or: rweb.NewServerWithOptions(rweb.WithAddress(":8080"), rweb.WithStaticContainSymlinks())
 ```
 
-### Static Options: Cache-Control, Index, SPA Fallback (v0.2.1+)
+### Static Options: Cache-Control, Index, SPA Fallback (v0.3.0+)
 
 `StaticFilesWithOptions` and `StaticFilesAbsWithOptions` (on `Server` and `Group`) take a
 `StaticOptions`; its zero value is plain `StaticFiles`.
 
 ```go
-// A single-page app at the site root ("/" can be mounted since v0.2.1) ...
+// A single-page app at the site root ("/" can be mounted since v0.3.0) ...
 s.StaticFilesWithOptions("/", "dist", 0, rweb.StaticOptions{
     Index:        "index.html", // served for a directory, and for "/" itself
     SPAFallback:  "index.html", // served (200) for any path that names no file
@@ -701,7 +701,7 @@ s.StaticFilesWithOptions("/assets/", "dist/assets", 1, rweb.StaticOptions{
 - An invalid `Index` or `SPAFallback` is refused at registration (a message is printed and
   no route is added).
 
-## Request Bodies (v0.2.1+: read on demand)
+## Request Bodies (v0.3.0+: read on demand)
 
 Nothing of a body is read before a handler asks. `Body()` reads it whole on first use;
 `BodyReader()` streams it; a multipart form is parsed straight off the connection.
@@ -1106,7 +1106,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
   Behind a reverse proxy that rewrites `Host` (rweb's own `Proxy` does), the
   origin's host is also matched against the proxy's `X-Forwarded-Host` when
   the proxy is a **trusted peer** (`TrustedProxies`; by default loopback and
-  private ranges; v0.2.1+), so the public origin works with no configuration.
+  private ranges; v0.3.0+), so the public origin works with no configuration.
   This is safe because a page cannot add headers to a WebSocket handshake.
   Behind a proxy this server does not trust, list the public origin in
   `AllowedOrigins`. A manual `ctx.UpgradeWebSocket()` takes no options, so it
@@ -1159,7 +1159,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
   connection: `ReadMessage` returns `rweb.ErrWebSocketBadControlFrame`, a close
   frame with code 1002 is sent and the connection is closed (RFC 6455 §5.5).
 - Messages must follow the fragmentation sequence and text must be UTF-8
-  (v0.2.1+), on the server and in `DialWebSocket` alike. A text or binary frame
+  (v0.3.0+), on the server and in `DialWebSocket` alike. A text or binary frame
   that arrives while a fragmented message is still open, or a continuation
   frame with no message to continue, fails the connection with 1002
   (`rweb.ErrWebSocketBadFragment`; RFC 6455 §5.4). A text message that is not
@@ -1172,7 +1172,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
       // the peer was sent 1007 and the connection is closed; just return
   }
   ```
-- Close frames from the peer are checked too (v0.2.1+), server and client
+- Close frames from the peer are checked too (v0.3.0+), server and client
   alike. A close frame with no body (what a browser's `ws.close()` with no
   arguments sends) is answered with a close frame with no body; `OnClose`
   handlers get code 1005 for it, and `ws.Close(1005, "")` (echoing that code
@@ -1183,7 +1183,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
   `ReadMessage` returns `rweb.ErrWebSocketBadClose` and no `OnClose` handler
   runs. Codes 1000–1003, 1007–1014 and 3000–4999 are accepted and echoed.
 - Every other protocol error also fails the connection with a close frame
-  (v0.2.1+, server and client alike; RFC 6455 §7.1.7): 1002 for RSV bits the
+  (v0.3.0+, server and client alike; RFC 6455 §7.1.7): 1002 for RSV bits the
   connection did not negotiate (`rweb.ErrWebSocketBadRSV`), a frame masked
   wrongly for its sender (`rweb.ErrWebSocketBadMask`) or a reserved opcode
   (`rweb.ErrWebSocketInvalidOpcode`); 1009 for a frame, a reassembled message
@@ -1192,7 +1192,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
   inflate (the error is the `compress/flate` one). The peer gets the code
   instead of a bare TCP close. An I/O error (EOF, reset, a read deadline) sends
   nothing and does not close the connection.
-- Control frames this side sends are kept within the rules (v0.2.1+; RFC 6455
+- Control frames this side sends are kept within the rules (v0.3.0+; RFC 6455
   §5.5, §7.4): `ws.Close(code, reason)` always sends a close frame the peer
   accepts. The reason is made valid UTF-8 (bad bytes → U+FFFD) and cut to
   123 bytes at a character boundary, so `ws.Close(1011, err.Error())` with a
@@ -1203,7 +1203,7 @@ These apply to `s.WebSocket()`, `s.WebSocketWithOptions()` and a manual
   `rweb.ErrWebSocketBadControlFrame` before writing anything; the connection
   stays open.
 - `WriteMessage`/`WriteMessages` send `TextMessage`, `BinaryMessage`,
-  `PingMessage` and `PongMessage` only (v0.2.1+). Any other type returns
+  `PingMessage` and `PongMessage` only (v0.3.0+). Any other type returns
   `rweb.ErrWebSocketBadMessageType` with nothing written and the connection
   open: `CloseMessage` (use `ws.Close(code, reason)`, which checks the code
   and reason, stops further writes and waits for the peer's answer; a close
@@ -1276,7 +1276,7 @@ calls `ws.Close` while the handler reads, the handler's `ReadMessage` returns
 the peer's answering close frame (`CloseMessage`) — or an error if the peer
 sends data first or never answers — and `Close` returns once it has, or after
 2 s. Once the peer's close frame has been read, any further `ReadMessage`
-returns `ErrWebSocketAlreadyClosed` at once (v0.2.1+), so a loop that reads on
+returns `ErrWebSocketAlreadyClosed` at once (v0.3.0+), so a loop that reads on
 past a `CloseMessage` ends instead of waiting. `Close` may also be called inside a ping, pong or `OnClose` handler; in an
 `OnClose` handler it answers the peer's close frame with its own code (without
 it, the peer's code is echoed back automatically).
@@ -1373,7 +1373,7 @@ s.Get("/ws/custom", func(ctx rweb.Context) error {
 })
 ```
 
-### WebSocket Client (v0.2.1+)
+### WebSocket Client (v0.3.0+)
 
 `rweb.DialWebSocket` connects to any WebSocket server (rweb or not) and returns
 the same `*rweb.WSConn` a server handler gets, so everything above applies:
@@ -1455,7 +1455,7 @@ The upstream call carries the client's request context: a client that disconnect
 cancels the upstream request, and the abandoned request is recorded as 502 without calling the
 error handler (no `[ERR]` log line).
 
-From v0.2.1:
+From v0.3.0:
 
 - **Redirects are passed through**, not followed: a 3xx from the upstream reaches the client.
   Earlier versions used `http.DefaultClient`, which followed them. A `Location` (or
@@ -1482,7 +1482,7 @@ From v0.2.1:
   `Proxy-Authenticate`, `Proxy-Authorization`; also the request's `Expect` (rweb already
   answered `100 Continue`). Repeated request headers keep every line (they used to collapse to
   the last one).
-- **WebSockets** (v0.2.1+): a handshake keeps its upgrade, and on the upstream's `101` the
+- **WebSockets** (v0.3.0+): a handshake keeps its upgrade, and on the upstream's `101` the
   client's connection is tied to the upstream's: frames are copied both ways, unparsed, until
   either side closes (subprotocol, compression, pings and the close handshake are the two
   ends' business). Any other answer (a `403` from the upstream's origin check, say) reaches
@@ -1494,13 +1494,13 @@ From v0.2.1:
 - **`X-Forwarded-*` is set**: `X-Forwarded-For` gets the peer's IP appended (`"client, proxy1,
   peer"`). `X-Forwarded-Proto` and `X-Forwarded-Host` are set to what this server saw,
   replacing values sent by an untrusted peer; a **trusted** peer's values (see
-  `TrustedProxies` under Client IP, below; v0.2.1+) are passed on, so a TLS-terminating load
+  `TrustedProxies` under Client IP, below; v0.3.0+) are passed on, so a TLS-terminating load
   balancer's `https` reaches the upstream. The upstream's `Host` is still the target's host.
 - **Upstream failures**: no response headers within `ProxyResponseHeaderTimeout` → **504**;
   unreachable, refused or a bad response → **502** (was 500). Both still go to the error
   handler, which logs them and keeps the status. The timeout covers only the wait for the
   headers, not a long body.
-- **A stalled upstream body** (v0.2.1+): with `ProxyReadTimeout` set, an upstream that sends
+- **A stalled upstream body** (v0.3.0+): with `ProxyReadTimeout` set, an upstream that sends
   nothing for that long mid-body has its request cancelled and the client's connection closed,
   so the client sees a truncated body. Only the wait on the upstream is timed, so a slow
   client is not cut off. Off by default (a proxied event stream or long poll may rightly go
@@ -1525,7 +1525,7 @@ s := rweb.NewServerWithOptions(
 req := ctx.Request()
 
 req.Method()              // GET, POST, etc.
-req.Scheme()              // "http" or "https" (v0.1.31+: from the connection when the target has none; v0.2.1+: a trusted proxy's X-Forwarded-Proto first)
+req.Scheme()              // "http" or "https" (v0.1.31+: from the connection when the target has none; v0.3.0+: a trusted proxy's X-Forwarded-Proto first)
 req.Host()                // Host the client asked for, as sent, port included: "example.com", "127.0.0.1:8080"
 req.Path()                // /users/123
 req.Query()               // Raw query string: "page=2&sort=name"
@@ -1533,8 +1533,8 @@ req.QueryParam("page")    // Single query parameter
 req.PathParam("id")       // Route parameter
 req.Header("Authorization") // Request header
 req.Body()                // Raw request body bytes (read on first call; see Request Bodies)
-req.BodyReader()          // The body as an io.Reader, streamed from the connection (v0.2.1+)
-req.BodyErr()             // Why the body could not be read, or nil; check after Body()/FormValue (v0.2.1+)
+req.BodyReader()          // The body as an io.Reader, streamed from the connection (v0.3.0+)
+req.BodyErr()             // Why the body could not be read, or nil; check after Body()/FormValue (v0.3.0+)
 req.FormValue("field")    // Form field value
 req.GetPostValue("field") // POST form value
 req.Context()             // context.Context, cancelled when the client disconnects (v0.2.0+)
@@ -1546,7 +1546,7 @@ the `Host` header and returned `"localhost"` for every ordinary request — do n
 for virtual hosting or a DNS-rebinding check on older versions; read `req.Header("Host")`.
 
 A scheme and host are taken only from an absolute-form target (`http://host/path`), and only
-from the part before `?`. Before v0.2.1 a `://` anywhere in the target counted, so
+from the part before `?`. Before v0.3.0 a `://` anywhere in the target counted, so
 `GET /redirect?url=http://evil.com/admin` was routed to `/admin` with `Host()` `"evil.com"`.
 A target that does not start with `/` and has no scheme (`OPTIONS *`, CONNECT's `host:port`)
 is kept whole as `req.Path()`.
@@ -1557,7 +1557,7 @@ is safe to echo. A missing `Host` is still tolerated.
 
 `req.Scheme()` (v0.1.31+) is the scheme of an absolute-form target if there is one, otherwise
 `"https"` when the connection is TLS and `"http"` when it is not. Before v0.1.31 it was `""`
-for ordinary requests. Since v0.2.1, when the connection's peer is a **trusted proxy**
+for ordinary requests. Since v0.3.0, when the connection's peer is a **trusted proxy**
 (`TrustedProxies`, see Client IP below; by default loopback and private ranges) and sends
 `X-Forwarded-Proto: https` (or `http`), `Scheme()` is that value. So behind nginx/Caddy
 terminating TLS on the same host or in Docker, `Scheme()` is `"https"` with no configuration,
@@ -1581,11 +1581,11 @@ s.Use(func(ctx rweb.Context) error {
 })
 ```
 
-### Client IP and Trusted Proxies (v0.2.1+)
+### Client IP and Trusted Proxies (v0.3.0+)
 
 `ctx.ClientIP()` is the client's address. `X-Forwarded-For` and `X-Real-IP` are read **only
 when the connection's peer is a trusted proxy**; from anyone else they are ignored and the
-answer is the peer's address. Before v0.2.1 the leftmost `X-Forwarded-For` entry was
+answer is the peer's address. Before v0.3.0 the leftmost `X-Forwarded-For` entry was
 returned from any peer, so any client could pick its own "IP" (rate limits, audit logs).
 
 `ServerOptions.TrustedProxies []netip.Prefix`:
