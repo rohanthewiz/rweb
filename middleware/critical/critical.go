@@ -16,11 +16,14 @@
 //	}))
 //
 // Handlers just render full HTML pages (element pairs naturally); responses
-// whose Content-Type is not text/html, with a non-2xx status, or a 206 (a
-// byte range of a static file, which has no <head> to inline into) pass
-// through untouched. Names that only appear after client-side script runs
-// (toggled classes, htmx swaps) must be listed in Options.Safelist or their
-// rules are pruned away.
+// whose Content-Type is not text/html, with a non-2xx status, a 206 (a
+// byte range of a static file, which has no <head> to inline into), or a
+// Content-Encoding (a gzipped page from StaticFS, whose bytes are not
+// HTML) pass through untouched. Browsers take gzip, so a page served by
+// StaticFS reaches them without its critical CSS: serve pages that need it
+// from a handler or StaticFiles. Names that only appear after client-side
+// script runs (toggled classes, htmx swaps) must be listed in
+// Options.Safelist or their rules are pruned away.
 package critical
 
 import (
@@ -47,6 +50,13 @@ func Middleware(opts stylcrit.Options) func(rweb.Context) error {
 			return nil
 		}
 		if !strings.Contains(res.Header("Content-Type"), "text/html") {
+			return nil
+		}
+		// An encoded body (StaticFS sends its gzip copy of a page to a
+		// client that takes one) is not HTML to scan: inlining into it
+		// would corrupt the stream. The page goes out as it is, without
+		// its critical CSS, as a non-HTML response would.
+		if res.Header("Content-Encoding") != "" {
 			return nil
 		}
 		body := res.Body()

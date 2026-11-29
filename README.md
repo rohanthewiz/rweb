@@ -19,7 +19,7 @@ Thanks and credit to Akyoto, especially for the radix tree!
 - Graceful shutdown: `s.Shutdown(ctx)` drains in-flight requests; `Run` does it on SIGINT/SIGTERM; `s.Serve(listener)` for your own listener
 - WebSockets, with optional permessage-deflate compression (`s.WebSocketWithOptions`), and a
   client (`rweb.DialWebSocket`)
-- Flexible static files handling
+- Flexible static files handling, from disk or from an `embed.FS` (gzipped once, content-hash ETags; see below)
 - Scales incredibly well with the number of routes
 - Route grouping with middleware support
 - Stylus CSS middleware — serve compiled [Stylus](https://stylus-lang.com/) stylesheets via [go-styl](https://github.com/rohanthewiz/go-styl) (see below)
@@ -245,6 +245,43 @@ func main() {
 	}
 }
 ```
+
+## Static Files from an embed.FS
+
+`StaticFS` serves an `fs.FS` (an `embed.FS`, typically) so that a binary carries its own
+assets and runs from any directory. It takes the same URL prefix, token stripping and
+`StaticOptions` as `StaticFiles`, but reads every file into memory once, when the route is
+registered, and does the per-file work there:
+
+- **ETag from the content** (128 bits of SHA-256): an `embed.FS` has no modification
+  times, so there is no `Last-Modified`, and `If-Modified-Since` is ignored for its files.
+  `If-None-Match` revalidation (304), `If-Match` (412) and byte ranges (206, 416) work as
+  for `StaticFiles`.
+- **A gzip copy** of each text, SVG, WebAssembly or uncompressed font file, kept when it is
+  at least a tenth smaller (compressed in parallel at startup). A client whose
+  `Accept-Encoding` admits gzip gets it, with `Content-Encoding: gzip`; every response for
+  such a file carries `Vary: Accept-Encoding`. A request with a `Range` gets the file's own
+  bytes.
+
+```go
+//go:embed static
+var staticFiles embed.FS
+
+sub, _ := fs.Sub(staticFiles, "static")
+
+// e.g. http://localhost:8080/static/js/app.js -> static/js/app.js in the binary
+s.StaticFS("/static/", sub, 1)
+
+// Cached for good: a hash of the files in the path, so a new build is a new URL.
+// The page references /static/v-<hash>/js/app.js; relative imports stay under it.
+s.StaticFSWithOptions("/static/v-"+hash+"/", sub, 2, rweb.StaticOptions{
+	CacheControl: "public, max-age=31536000, immutable",
+})
+```
+
+The files are a snapshot: an `os.DirFS` passed here is not re-read when it changes, so serve a
+directory being edited with `StaticFiles`. Middleware that rewrites bodies must leave a response
+with a `Content-Encoding` alone (the critical CSS middleware does).
 
 ## Route Parameters
 
@@ -585,7 +622,7 @@ v2.Get("/users", v2UsersHandler)
 
 Group middleware works like `s.Use` middleware: it passes control on only by calling `ctx.Next()`. A group middleware that returns without calling `Next()` (for example after writing a 401) ends the request there; later group middleware and the route handler do not run.
 
-Groups support all HTTP methods (`Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, `Options`, `Connect`, `Trace`) as well as `StaticFiles` and `Proxy`.
+Groups support all HTTP methods (`Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, `Options`, `Connect`, `Trace`) as well as `StaticFiles`, `StaticFS` and `Proxy`.
 
 ## Cookies
 

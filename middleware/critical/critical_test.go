@@ -1,6 +1,9 @@
 package critical
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -158,5 +161,39 @@ func TestStaticFileRangeAndValidators(t *testing.T) {
 	part := s.Request(http.MethodGet, "/s/page.html", []rweb.Header{{Key: "Range", Value: "bytes=0-9"}}, nil)
 	if part.Status() != http.StatusPartialContent || string(part.Body()) != page[:10] {
 		t.Errorf("range = %d %q, want 206 %q untouched", part.Status(), part.Body(), page[:10])
+	}
+}
+
+// A page from StaticFS comes gzipped to a client that takes it: those
+// bytes are not HTML, and the middleware passes the response on untouched,
+// its strong ETag included (it would weaken the tag of a page it
+// rewrote). The same page unencoded is still inlined.
+func TestGzippedStaticPageUntouched(t *testing.T) {
+	// Long enough for gzip to pay, so StaticFS keeps a copy.
+	page := strings.Replace(renderPage(), "</body>",
+		strings.Repeat(`<p class="card">filler</p>`, 100)+"</body>", 1)
+	s := rweb.NewServer(rweb.ServerOptions{Address: ":0"})
+	s.Use(Middleware(stylcrit.Options{Path: "app.styl", FS: testFS}))
+	s.StaticFS("/s/", fstest.MapFS{"page.html": {Data: []byte(page)}}, 1)
+
+	zipped := s.Request(http.MethodGet, "/s/page.html", []rweb.Header{{Key: "Accept-Encoding", Value: "gzip"}}, nil)
+	if zipped.Header("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", zipped.Header("Content-Encoding"))
+	}
+	if et := zipped.Header("ETag"); strings.HasPrefix(et, "W/") || et == "" {
+		t.Errorf("gzipped page ETag = %q, want StaticFS's strong tag", et)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(zipped.Body()))
+	if err != nil {
+		t.Fatalf("gzipped page no longer gzip: %v", err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil || string(got) != page {
+		t.Errorf("gzipped page decodes to %d bytes (err %v), want the page as stored", len(got), err)
+	}
+
+	plain := s.Request(http.MethodGet, "/s/page.html", nil, nil)
+	if !strings.Contains(string(plain.Body()), "<style>") {
+		t.Errorf("unencoded page not inlined")
 	}
 }

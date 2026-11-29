@@ -1,6 +1,7 @@
 package rweb
 
 import (
+	"io/fs"
 	"path"
 	"slices"
 )
@@ -120,6 +121,21 @@ func (g *Group) StaticFilesAbs(reqDir string, targetDir string, nbrOfTokensToStr
 func (g *Group) StaticFilesAbsWithOptions(reqDir string, targetDir string, nbrOfTokensToStrip int, opts StaticOptions) {
 	fullPath := path.Join(g.prefix, reqDir)
 	g.server.staticFilesAbs(fullPath, targetDir, nbrOfTokensToStrip, opts, g.wrap)
+}
+
+// StaticFS serves the files of fsys (an embed.FS, typically) with the group
+// prefix, behind the group's middleware as StaticFiles is. See
+// Server.StaticFS: the files are read and gzipped once, at registration.
+func (g *Group) StaticFS(reqDir string, fsys fs.FS, nbrOfTokensToStrip int) {
+	fullPath := path.Join(g.prefix, reqDir)
+	g.server.staticFS(fullPath, fsys, nbrOfTokensToStrip, StaticOptions{}, g.wrap)
+}
+
+// StaticFSWithOptions is StaticFS with StaticOptions. See
+// Server.StaticFSWithOptions.
+func (g *Group) StaticFSWithOptions(reqDir string, fsys fs.FS, nbrOfTokensToStrip int, opts StaticOptions) {
+	fullPath := path.Join(g.prefix, reqDir)
+	g.server.staticFS(fullPath, fsys, nbrOfTokensToStrip, opts, g.wrap)
 }
 
 // Proxy sets up a reverse proxy with the group prefix.

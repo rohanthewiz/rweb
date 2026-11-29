@@ -2,8 +2,10 @@ package rweb
 
 // Serving a file from disk: validators (ETag, Last-Modified), conditional
 // requests (304 / 412) and single byte ranges (206 / 416). SendFile,
-// SendFileAs and every StaticFiles route go through serveFile, so the two
-// paths cannot drift apart on caching or range behaviour.
+// SendFileAs and every StaticFiles route go through serveFile, and
+// StaticFS (static_fs.go, files held in memory) through serveBody, which
+// serveFile wraps, so none of them can drift apart on caching or range
+// behaviour.
 //
 // One request, in the order RFC 9110 §13.2.2 evaluates it:
 //
@@ -126,14 +128,61 @@ func fileETag(modTime time.Time, size int64) string {
 // The response owns f from here on: it is either handed to Stream, which
 // closes it once sent, or closed before returning.
 func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl string) error {
+	modTime, size := info.ModTime(), info.Size()
+	return serveBody(ctx, fileBody{
+		content: f,
+		size:    size,
+		modTime: modTime,
+		etag:    fileETag(modTime, size),
+	}, name, cacheControl)
+}
+
+// fileBody is one representation of a file, as serveBody sends it: the
+// bytes and the validators that describe them. A file on disk is one (its
+// own bytes, ETag from mtime and size); a StaticFS file is one or two (its
+// bytes, and a gzip copy of them, each with its own content-hash ETag).
+type fileBody struct {
+	// content is read from its start, or seeked to a range's first byte.
+	// It is closed, if it is an io.Closer, once sent or, for a bodiless
+	// answer, before serveBody returns.
+	content io.ReadSeeker
+	size    int64
+	// modTime is the zero time when it is not known (an embed.FS has
+	// none): then there is no Last-Modified, and the date conditions
+	// (If-Modified-Since, If-Unmodified-Since) are ignored, as RFC 9110
+	// §13.1.3-4 direct for a resource without a modification date.
+	modTime time.Time
+	// etag is strong and must differ between representations: two bodies
+	// of one file (identity and gzip) never share a tag.
+	etag string
+	// encoding is the Content-Encoding of content, "" for the file's own
+	// bytes. An encoded body is always sent whole: a Range addresses the
+	// file's own bytes, so the caller picks the identity body for a
+	// request that has one, and the encoded response does not advertise
+	// Accept-Ranges.
+	encoding string
+}
+
+// closeContent closes c when it is an io.Closer (an *os.File); a reader
+// over bytes held in memory has nothing to close.
+func closeContent(c io.ReadSeeker) {
+	if cl, ok := c.(io.Closer); ok {
+		_ = cl.Close()
+	}
+}
+
+// serveBody is serveFile for any fileBody: validators, conditional
+// requests, one byte range, the file headers and the stream. serveFile and
+// StaticFS both come through here, so a file on disk and a file held in
+// memory cannot drift apart on caching or range behaviour.
+func serveBody(ctx Context, body fileBody, name, cacheControl string) error {
 	res := ctx.Response()
 	req := ctx.Request()
-	modTime, size := info.ModTime(), info.Size()
-	etag := fileETag(modTime, size)
+	f, modTime, size, etag := body.content, body.modTime, body.size, body.etag
 
 	switch checkPreconditions(ctx, etag, modTime) {
 	case consts.StatusNotModified:
-		_ = f.Close()
+		closeContent(f)
 		// A 304 carries what a cache needs to refresh its stored copy
 		// (RFC 9110 §15.4.5): Date, ETag, and Cache-Control when the 200
 		// would have had one. Last-Modified is left out: with an ETag
@@ -146,7 +195,7 @@ func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl str
 		ctx.SetStatus(consts.StatusNotModified)
 		return nil
 	case consts.StatusPreconditionFailed:
-		_ = f.Close()
+		closeContent(f)
 		ctx.SetStatus(consts.StatusPreconditionFailed)
 		return nil
 	}
@@ -156,14 +205,14 @@ func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl str
 	// is checked first: a client whose copy is stale gets the whole file,
 	// not a span of the new one to splice onto its old bytes.
 	start, length, ranged := int64(0), size, rangeIgnored
-	if req.Method() == consts.MethodGet {
+	if req.Method() == consts.MethodGet && body.encoding == "" {
 		if rh := req.Header(consts.HeaderRange); rh != "" &&
 			ifRangeHolds(req.Header(consts.HeaderIfRange), etag, modTime) {
 			start, length, ranged = parseByteRange(rh, size)
 		}
 	}
 	if ranged == rangeUnsatisfiable {
-		_ = f.Close()
+		closeContent(f)
 		// The size lets the client form a satisfiable request (RFC 9110
 		// §15.5.17). No body: writeResponse sends Content-Length: 0.
 		res.SetHeader(consts.HeaderContentRange, "bytes */"+strconv.FormatInt(size, 10))
@@ -174,16 +223,23 @@ func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl str
 
 	setFileHeaders(ctx, name, modTime)
 	res.SetHeader(consts.HeaderETag, etag)
-	// Advertised on every file response, 200 included, so that a media
-	// player or download manager knows it may seek or resume.
-	res.SetHeader(consts.HeaderAcceptRanges, "bytes")
+	if body.encoding == "" {
+		// Advertised on every file response, 200 included, so that a media
+		// player or download manager knows it may seek or resume.
+		res.SetHeader(consts.HeaderAcceptRanges, "bytes")
+	} else {
+		// Not for an encoded body: its Content-Length is the encoded size,
+		// and a client that worked out a span from it would get the
+		// file's own bytes at those offsets (see fileBody.encoding).
+		res.SetHeader(consts.HeaderContentEncoding, body.encoding)
+	}
 	if cacheControl != "" {
 		res.SetHeader(consts.HeaderCacheControl, cacheControl)
 	}
 
 	if ranged == rangeSatisfiable {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			_ = f.Close()
+			closeContent(f)
 			return err
 		}
 		res.SetHeader(consts.HeaderContentRange, "bytes "+strconv.FormatInt(start, 10)+"-"+
@@ -206,14 +262,20 @@ func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl str
 //     other methods a matching If-None-Match is 412, and If-Modified-Since
 //     does not apply.
 //
-// Dates compare at one-second grain, the resolution of an HTTP date.
+// Dates compare at one-second grain, the resolution of an HTTP date. A
+// zero modTime means the date is not known (a file from an embed.FS), and
+// both date conditions are then ignored, as RFC 9110 §13.1.3-4 require.
+// Against the zero time every If-Modified-Since would be a 304, so a
+// client holding any copy at all (another version's, under the same URL)
+// would keep it, and no If-Unmodified-Since could ever fail.
 func checkPreconditions(ctx Context, etag string, modTime time.Time) int {
 	req := ctx.Request()
+	dated := !modTime.IsZero()
 	if im := req.Header(consts.HeaderIfMatch); im != "" {
 		if !etagListMatches(im, etag, true) {
 			return consts.StatusPreconditionFailed
 		}
-	} else if ius := req.Header(consts.HeaderIfUnmodifiedSince); ius != "" {
+	} else if ius := req.Header(consts.HeaderIfUnmodifiedSince); ius != "" && dated {
 		// An unparseable date is ignored, as RFC 9110 §13.1.4 directs.
 		if t, err := http.ParseTime(ius); err == nil && modTime.Truncate(time.Second).After(t) {
 			return consts.StatusPreconditionFailed
@@ -229,7 +291,7 @@ func checkPreconditions(ctx Context, etag string, modTime time.Time) int {
 			}
 			return consts.StatusPreconditionFailed
 		}
-	} else if getOrHead && notModifiedSince(ctx, modTime) {
+	} else if getOrHead && dated && notModifiedSince(ctx, modTime) {
 		return consts.StatusNotModified
 	}
 	return 0

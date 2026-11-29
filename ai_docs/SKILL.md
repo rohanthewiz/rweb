@@ -701,6 +701,43 @@ s.StaticFilesWithOptions("/assets/", "dist/assets", 1, rweb.StaticOptions{
 - An invalid `Index` or `SPAFallback` is refused at registration (a message is printed and
   no route is added).
 
+### Embedded Files: StaticFS (v0.4.0+)
+
+`StaticFS` / `StaticFSWithOptions` (on `Server` and `Group`) serve an `fs.FS`, an
+`embed.FS` typically, so a binary carries its assets and runs from any directory. Same
+prefix, token stripping and `StaticOptions` as `StaticFiles`; the kept tokens name a
+directory in the FS.
+
+```go
+//go:embed static
+var staticFiles embed.FS
+
+sub, _ := fs.Sub(staticFiles, "static")
+s.StaticFS("/static/", sub, 1) // GET /static/js/app.js -> static/js/app.js in the binary
+
+// Cached for good under a content hash of the files (computed by the app):
+// a new build is a new URL. Relative imports between modules stay under it.
+s.StaticFSWithOptions("/static/v-"+hash+"/", sub, 2, rweb.StaticOptions{
+    CacheControl: "public, max-age=31536000, immutable",
+})
+```
+
+- Every file is read into memory **at registration**, once: a snapshot. An `os.DirFS` is
+  not re-read when it changes; for a directory being edited, use `StaticFiles`.
+- ETag is a content hash (`"<32 hex>"`), not a time. An `embed.FS` has no mod times: no
+  `Last-Modified`, and `If-Modified-Since` / `If-Unmodified-Since` are ignored for it.
+  304, 412, 206 and 416 work as for `StaticFiles`.
+- A gzip copy is made at startup (in parallel) of text, SVG, wasm and uncompressed font
+  files when it saves at least a tenth. It is sent when `Accept-Encoding` admits gzip
+  (q-values honoured; no header = the file's own bytes) and there is no `Range`, with
+  `Content-Encoding: gzip`, its own ETag (`"<hash>-gzip"`) and no `Accept-Ranges`. Every
+  response for such a file carries `Vary: Accept-Encoding` (added beside any Vary already
+  set).
+- Body-rewriting middleware must leave a response with a `Content-Encoding` alone; the
+  critical CSS middleware does, so a StaticFS page reaches a browser without inlined CSS.
+- A nil FS, a directory the kept tokens don't name, or an `SPAFallback` naming no file is
+  refused at registration (logged, no route).
+
 ## Request Bodies (v0.3.0+: read on demand)
 
 Nothing of a body is read before a handler asks. `Body()` reads it whole on first use;
