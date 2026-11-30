@@ -40,7 +40,7 @@ func main() {
 
 ### TLS/HTTPS Configuration
 
-Note: the TLS listener binds `TLS.TLSAddr` (not `Address`). `Address` is the plain-HTTP address, used by `RunWithHttpsRedirect()` for the 80 -> 443 redirect server.
+Note: the TLS listener binds `TLS.TLSAddr` (not `Address`). `Address` is the plain-HTTP address, used by `RunWithHttpsRedirect()` for the 80 -> 443 redirect server. The redirect goes to the same host, path and query on the TLS listener's port (`TLS.RedirectPort` overrides it, for a port mapping); the client's plain-HTTP port is dropped (v0.5.0+).
 
 ```go
 s := rweb.NewServer(rweb.ServerOptions{
@@ -70,12 +70,37 @@ s := rweb.NewServer(rweb.ServerOptions{
         Config:  m.TLSConfig(), // GetCertificate handles issuance + renewal + TLS-ALPN challenges
     },
 })
-// Serve HTTP-01 challenges and redirect everything else to HTTPS
-go http.ListenAndServe(":80", m.HTTPHandler(nil))
+// Serve HTTP-01 challenges and redirect everything else to HTTPS.
+// rweb.HTTPSRedirectHandler, not nil: autocert's own fallback drops a non-443 port.
+go http.ListenAndServe(":80", m.HTTPHandler(rweb.HTTPSRedirectHandler("443")))
 if err := s.Run(); err != nil { // nil after a graceful shutdown
     log.Fatal(err)
 }
 ```
+
+Certbot renewing cert files with the site up (v0.5.0+): set `TLS.ACMEWebroot` and run
+`RunWithHttpsRedirect()`. Port 80 then serves `/.well-known/acme-challenge/<token>` from
+that directory (valid ACME tokens only, nothing else is readable) and 301s the rest, so
+`certbot renew --webroot -w /var/www/certbot` works unattended. Supply a `TLS.Config` whose
+`GetCertificate` reloads the files when they change, or the new cert waits for a restart.
+
+```go
+s := rweb.NewServer(rweb.ServerOptions{
+    Address: ":80",
+    TLS: rweb.TLSCfg{
+        UseTLS:      true,
+        TLSAddr:     ":443",
+        Config:      &tls.Config{GetCertificate: reloader.GetCertificate},
+        ACMEWebroot: "/var/www/certbot",
+    },
+})
+if err := s.RunWithHttpsRedirect(); err != nil {
+    log.Fatal(err)
+}
+```
+
+For a port-80 server of your own, the pieces are net/http handlers:
+`rweb.HTTPSRedirectHandler(tlsPort)` and `rweb.ACMEWebrootHandler(webroot, next)`.
 
 ### Connection Limits and Timeouts (v0.3.0+)
 

@@ -556,6 +556,22 @@ type TLSCfg struct {
 	// pins whatever was on disk at boot for the life of the process.
 	// A zero MinVersion is raised to TLS 1.2 to match the static path.
 	Config *tls.Config
+
+	// The two fields below are read only by RunWithHttpsRedirect, for its
+	// plain-HTTP listener on Address (see https_redirect.go).
+
+	// ACMEWebroot, when set, makes that listener answer ACME HTTP-01
+	// challenges from this certbot --webroot directory before redirecting
+	// everything else (ACMEWebrootHandler), so `certbot renew --webroot -w
+	// <dir>` can renew the certificate with the site up. Pair it with a
+	// Config whose GetCertificate reloads the renewed files.
+	ACMEWebroot string
+
+	// RedirectPort is the HTTPS port the redirect sends browsers to. Empty
+	// means the port the TLS listener is bound to (TLSAddr's). Set it when a
+	// port mapping publishes HTTPS on another port: a container listening on
+	// :8443 behind a published 443 sets "443".
+	RedirectPort string
 }
 
 // Server is the HTTP Server.
@@ -1988,15 +2004,23 @@ const (
 
 // RunWithHttpsRedirect runs the server over TLS (TLS.TLSAddr) and, beside it,
 // a plain-HTTP server on Address that answers every request with a 301 to
-// the same URL over https. Signals are handled as by Run, and stop both
-// sides: SIGINT or SIGTERM shuts both down (the redirector with net/http's
-// Shutdown, under the same ShutdownTimeout) and returns. An error on either
-// side, a listener that cannot be opened included, stops the other too and
-// is returned; a process is never left serving redirects to a server that
-// is gone.
+// the same host, path and query over https (HTTPSRedirectHandler), on the TLS
+// listener's port or TLS.RedirectPort. With TLS.ACMEWebroot set it first
+// answers ACME HTTP-01 challenges from that directory (ACMEWebrootHandler).
+// Signals are handled as by Run, and stop both sides: SIGINT or SIGTERM
+// shuts both down (the redirector with net/http's Shutdown, under the same
+// ShutdownTimeout) and returns. An error on either side, a listener that
+// cannot be opened included, stops the other too and is returned; a process
+// is never left serving redirects to a server that is gone.
 //
 // The redirector is net/http's server, with its own timeouts (above) rather
 // than the ServerOptions limits, which are about rweb's own connections.
+//
+// Before v0.5.0 the redirect reused the request's Host as sent, port and
+// all: a client that sent Host: example.org:80 was sent to
+// https://example.org:80, and a TLS listener on any port but 443 could not
+// be reached. A deployment that relied on that (HTTPS on :8443 inside a
+// container, published as 443) now sets TLS.RedirectPort.
 func (s *Server) RunWithHttpsRedirect() error {
 	ln, err := s.listen()
 	if err != nil {
@@ -2008,10 +2032,7 @@ func (s *Server) RunWithHttpsRedirect() error {
 		return err
 	}
 	redirector := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			httpsURL := "https://" + r.Host + r.RequestURI
-			http.Redirect(w, r, httpsURL, http.StatusMovedPermanently)
-		}),
+		Handler:           s.redirectorHandler(ln),
 		ReadHeaderTimeout: redirectReadHeaderTimeout,
 		ReadTimeout:       redirectReadTimeout,
 		WriteTimeout:      redirectWriteTimeout,
@@ -2019,6 +2040,29 @@ func (s *Server) RunWithHttpsRedirect() error {
 		MaxHeaderBytes:    redirectMaxHeaderBytes,
 	}
 	return s.runUntilSignal(ln, redirector, rl)
+}
+
+// redirectorHandler builds RunWithHttpsRedirect's plain-HTTP handler: the
+// HTTPS redirect, wrapped by the ACME webroot handler when one is set.
+//
+// The redirect's port is TLS.RedirectPort, or else the port tlsLn is
+// actually bound to. Taking it from the listener, not from parsing TLSAddr,
+// also covers ":0" (an ephemeral port, as tests use) and a TLSAddr given as
+// a service name (":https").
+func (s *Server) redirectorHandler(tlsLn net.Listener) http.Handler {
+	port := s.options.TLS.RedirectPort
+	if port == "" {
+		if a, ok := tlsLn.Addr().(*net.TCPAddr); ok {
+			port = strconv.Itoa(a.Port)
+		} else if _, p, err := net.SplitHostPort(s.options.TLS.TLSAddr); err == nil {
+			port = p // not a TCP listener (a test double): fall back to the config
+		}
+	}
+	var h http.Handler = HTTPSRedirectHandler(port)
+	if s.options.TLS.ACMEWebroot != "" {
+		h = ACMEWebrootHandler(s.options.TLS.ACMEWebroot, h)
+	}
+	return h
 }
 
 // Run listens on Address (or, with TLS.UseTLS, on TLS.TLSAddr over TLS) and

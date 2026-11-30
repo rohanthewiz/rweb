@@ -208,7 +208,8 @@ func TestRunWithHttpsRedirectStopsOnSignal(t *testing.T) {
 	go func() { done <- s.RunWithHttpsRedirect() }()
 	recv(t, ready, "ReadyChan")
 
-	// The redirector answers 301 to the same path over https.
+	// The redirector answers 301 to the same path over https, on the TLS
+	// listener's port (not the redirector's own, as before v0.5.0).
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
@@ -224,8 +225,9 @@ func TestRunWithHttpsRedirectStopsOnSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "https://"+redirectAddr+"/a?b=1" {
-		t.Fatalf("redirect: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	want := "https://" + s.GetListenAddr() + "/a?b=1" // 127.0.0.1:<TLS port>
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != want {
+		t.Fatalf("redirect: %d %q, want 301 %q", resp.StatusCode, resp.Header.Get("Location"), want)
 	}
 
 	_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM)

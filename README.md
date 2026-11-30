@@ -516,6 +516,46 @@ close frame (1001, going away), ends SSE streams, and waits for requests in prog
 finish. If its context ends first, it closes the remaining connections and returns the
 context's error. It is safe to call more than once; a server can be served again afterwards.
 
+## HTTPS, Redirects and Certificate Renewal
+
+With `TLS.UseTLS` the server listens on `TLS.TLSAddr`; `Address` is then the plain-HTTP
+address. `RunWithHttpsRedirect()` serves both: TLS on `TLSAddr`, and on `Address` a 301 to
+the same host, path and query over https, on the TLS listener's port (or
+`TLS.RedirectPort`, for a port mapping such as a container's `:8443` published as 443).
+The port the client used for plain HTTP is never carried over, so `Host: example.org:80`
+goes to `https://example.org/`.
+
+To renew certbot certificates with the site up, set `TLS.ACMEWebroot`: the plain-HTTP side
+then answers `/.well-known/acme-challenge/<token>` from that directory before redirecting
+the rest, and `certbot renew --webroot -w <dir>` runs unattended. Only valid ACME tokens
+are read; nothing else under the directory can be fetched. Pair it with a `TLS.Config`
+whose `GetCertificate` reloads the renewed files, or the new certificate is not served
+until a restart.
+
+```go
+s := rweb.NewServer(rweb.ServerOptions{
+	Address: ":80",
+	TLS: rweb.TLSCfg{
+		UseTLS:      true,
+		TLSAddr:     ":443",
+		Config:      &tls.Config{GetCertificate: reloader.GetCertificate},
+		ACMEWebroot: "/var/www/certbot",
+	},
+})
+if err := s.RunWithHttpsRedirect(); err != nil {
+	log.Fatal(err)
+}
+```
+
+The two pieces are also exported as net/http handlers, for a port-80 server of your own:
+`rweb.HTTPSRedirectHandler(tlsPort)` and `rweb.ACMEWebrootHandler(webroot, next)`. With
+Let's Encrypt's autocert, wrap the redirect in the manager's handler (its own fallback
+redirect drops a non-443 port):
+
+```go
+go http.ListenAndServe(":80", m.HTTPHandler(rweb.HTTPSRedirectHandler("443")))
+```
+
 ## WebSockets
 
 ```go
