@@ -77,11 +77,6 @@ func transferEncodingReply(v string) string {
 // errBadChunk reports a malformed chunked body; it is answered 400.
 var errBadChunk = errors.New("rweb: malformed chunked request body")
 
-// errChunkTooLarge reports a chunked body over the size cap; it is answered
-// 413. It is ErrBodyTooLarge (request_body.go) under its older name: the
-// cap is one rule, whichever framing meets it.
-var errChunkTooLarge = ErrBodyTooLarge
-
 // parseChunkSizeLine returns the size from a chunk-size line:
 //
 //	chunk-size [ BWS ";" chunk-ext ] CRLF
