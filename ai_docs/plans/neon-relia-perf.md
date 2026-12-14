@@ -59,6 +59,16 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - `-race` test in `proxy_upload_test.go`: slow-reading upstream sends an immediate 401 before draining a ~200 KB buffered POST and a ~512 KB chunked POST, followed immediately by a second keep-alive POST with different payload bytes on the same connection.
 
+> **Status (2026-12-14): done.** Neither of the two fixes above was used; a third was chosen. The proxy marks `request.bodyLent` when it hands the buffered bytes to the Transport (a whole body, the WebSocket-handshake body, or a streamed chunked body's 256 KB head). `Clean` then drops that array instead of reusing it, so the Transport keeps a buffer nothing else will write to.
+> - **Why not `bytes.Clone`:** it costs the same allocation plus a copy, on every proxied request.
+> - **Why not a reader that stops at the end of the request (serving the prefix under the lease):** it would need no allocation, but the Transport only writes the head and body together for the `bytes`/`strings` readers it knows (`isKnownInMemoryReader`). Any other type gets its head flushed separately: one more write and one more packet per proxied request.
+> - **Why not wait for the body's `Close`:** a failed round trip closes the body itself, even if the write goroutine is still reading it (net/http issue 49621).
+> - **Cost:** after a proxied request with a body, the next request on that context allocates a new body buffer. A bodyless proxied request lends nothing.
+> - **Tests:** a gated upstream conn holds the Transport mid-upload, so both tests are deterministic.
+>   - `TestProxyBufferedUploadNotOverwrittenByNextRequest` reproduced the corruption before the fix: the upstream was sent the second request's bytes at offset 69456, and `-race` flagged it.
+>   - `TestProxyStreamedUploadPrefixNotKeptByContext` showed the context returning to the pool with the 256 KB prefix still attached.
+>   - `TestProxyBodylessRequestLendsNothing` guards the GET path.
+
 ---
 
 ### R-04 · `Proxy` path traversal out of target base path & trailing-slash prefix bug · priority high (traversal) / low (trailing slash)

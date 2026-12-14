@@ -281,6 +281,21 @@ func (ctx *context) Clean() {
 	if cap(ctx.request.body) > maxRetainedBuf {
 		ctx.request.body = make([]byte, 0)
 	}
+	// A body buffer lent to Proxy's upstream request is let go whatever its
+	// size. The Transport may still be reading it (an upstream that answered
+	// before taking the whole upload), and nothing says when it stops: the
+	// body's Close is no proof, since a failed round trip closes the body
+	// itself whether or not the write goroutine is done reading it (net/http
+	// transport.go, issue 49621). Kept, the buffer would take the
+	// next request's body, this connection's or, through the context pool,
+	// another client's, and the Transport would send those bytes upstream as
+	// the rest of this upload. Let go, it stays alive as long as the Transport
+	// holds it, and the next request starts from newContext's size. The cost
+	// is that one allocation, only after a proxied request with a body.
+	if ctx.request.bodyLent {
+		ctx.request.body = make([]byte, 0)
+		ctx.request.bodyLent = false
+	}
 	if cap(ctx.response.body) > maxRetainedBuf {
 		ctx.response.body = make([]byte, 0, 1024)
 	}

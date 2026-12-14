@@ -1330,11 +1330,41 @@ func (s *Server) proxy(pathPrefix string, targetURL string, prefixTokensToRemove
 			}
 		}
 
+		// The buffered bytes below go to the Transport as they are, from the
+		// context's own request.body, and are not copied: the Transport
+		// writes them on a goroutine of its own and may still be reading
+		// them after the response has been relayed (an upstream that answers
+		// before it has taken the whole upload). So request.body is marked
+		// lent, and Clean lets its array go instead of filling it with the
+		// next request's body. Three ways were weighed:
+		//
+		//	lend (this)     no copy; Body() still readable by middleware after
+		//	                the proxy; the Transport sees a *bytes.Buffer or
+		//	                *bytes.Reader, so writes head and body together.
+		//	                Costs the next request on this context a fresh buffer.
+		//	bytes.Clone     the same allocation, plus a copy, every time.
+		//	reader that     no allocation, but the Transport only coalesces
+		//	stops reading   head and body for the bytes/strings readers it
+		//	at request end  knows (isKnownInMemoryReader): any other type has
+		//	                its head flushed on its own, one more write and
+		//	                packet per proxied request.
+		//
+		// An empty body is not lent: net/http sends http.NoBody in its place
+		// and never touches the buffer, so a proxied GET keeps the pooled
+		// buffer. rq is nil only for a foreign ItfRequest, whose body is not
+		// pooled.
+		lend := func(body []byte) {
+			if rq != nil && len(body) > 0 {
+				rq.bodyLent = true
+			}
+		}
+
 		// upBody is the streaming body, nil when the body is buffered.
 		var upBody *proxyRequestBody
 		if wholeBody {
 			if ctxReq.Body() != nil {
 				buf := bytes.NewBuffer(ctxReq.Body())
+				lend(ctxReq.Body())
 				req, err = http.NewRequestWithContext(upCtx, ctx.Request().Method(), proxyURL, buf)
 			} else {
 				req, err = http.NewRequestWithContext(upCtx, ctx.Request().Method(), proxyURL, nil)
@@ -1355,7 +1385,12 @@ func (s *Server) proxy(pathPrefix string, targetURL string, prefixTokensToRemove
 				length = int64(len(rq.body)) + rq.lazy.remain
 			}
 			if len(rq.body) > 0 {
+				// Lent like a buffered body (above). The lease does not
+				// cover this part: detach stops reads of the connection,
+				// not of this reader, which the MultiReader may still be
+				// in when the request ends.
 				upstream = io.MultiReader(bytes.NewReader(rq.body), upBody)
+				lend(rq.body)
 			}
 			req, err = http.NewRequestWithContext(upCtx, ctx.Request().Method(), proxyURL, upstream)
 			if err != nil {

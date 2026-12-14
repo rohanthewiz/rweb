@@ -89,7 +89,14 @@ type request struct {
 	ContentType []byte // shortcut to content type
 	headers     []Header
 	body        []byte
-	params      []rtr.Parameter
+	// bodyLent: body's backing array has been handed to a goroutine that
+	// may go on reading it after the request has ended: Proxy's upstream
+	// request, whose Transport writes the body on a goroutine of its own
+	// (see the proxy handler in Server.go). Clean then lets the array go
+	// rather than keep it for the next request, which would fill it while
+	// it is still being read.
+	bodyLent bool
+	params   []rtr.Parameter
 
 	// multipartForm holds the parsed form once parsing has succeeded.
 	// multipartParseErr caches a prior parse failure so callers (GetFormFile,

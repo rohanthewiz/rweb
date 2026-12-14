@@ -29,7 +29,8 @@ import (
 //	           names, Keep-Alive, TE, Upgrade, ...), X-Forwarded-For/-Proto/
 //	           -Host set; Host = the target's
 //	           body: up to 256 KB (proxyBufferBodyMax) buffered and sent
-//	           with a Content-Length, Expect dropped; a larger one streamed
+//	           with a Content-Length, Expect dropped, the buffer lent to
+//	           the Transport, never reused (request.bodyLent); a larger one streamed
 //	           from the client's connection as it arrives
 //	           (proxyRequestBody), with the client's "Expect: 100-continue"
 //	           passed on so the upstream decides whether it is sent at all
@@ -563,7 +564,10 @@ func appendUpgradeHead(b []byte, h http.Header) []byte {
 // while it trickles a form post (the reason nginx buffers request bodies by
 // default). Past this size those conveniences cost real memory per request,
 // so the body goes through as it arrives. The value is maxRetainedBuf: up to
-// there the body sits in the context's pooled buffer and costs no allocation.
+// there the body is read into the context's pooled buffer, which is then
+// lent to the upstream request rather than copied (request.bodyLent: the
+// Transport may read it after the request is over, so the context gives it
+// up and the next request on it allocates a fresh one).
 const proxyBufferBodyMax = maxRetainedBuf
 
 // errProxyBodyDetached is what the upstream request's body read returns
