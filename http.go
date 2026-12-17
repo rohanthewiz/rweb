@@ -115,6 +115,26 @@ func hasToken(v, token string) bool {
 	return false
 }
 
+// headerHasToken reports whether any line of the header named name lists
+// token, by hasToken's rule (comma list, case-insensitive, whole tokens).
+//
+// A list header may be sent over several lines, which mean the same as one
+// line with the values joined by commas (RFC 9110 §5.3), so every line is
+// looked at, not only the first, as Header(name) would. Joining them first
+// would cost an allocation for nothing: a token never spans two lines.
+//
+//	Connection: keep-alive      headerHasToken(h, "Connection", "upgrade") = true
+//	Connection: Upgrade
+//	Connection: x-upgrade       = false (a token is matched whole)
+func headerHasToken(headers []Header, name, token string) bool {
+	for _, h := range headers {
+		if strings.EqualFold(h.Key, name) && hasToken(h.Value, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // isValidHeaderKey reports whether k is a legal header field name:
 //
 //	field-name = token                                     (RFC 9110 §5.1)

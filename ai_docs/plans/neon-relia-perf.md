@@ -331,6 +331,29 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - Multi-line `Cookie`, multi-line `Connection`, multi-line `Sec-WebSocket-Extensions`, `Connection: x-upgrade` rejected, and `POST` with WebSocket headers through `Proxy` not treated as an upgrade.
 
+> **Status (2026-12-17): done.** Reproduced first, in the new `upgrade_headers_test.go`:
+> - POST, PUT and OPTIONS with the handshake headers passed `IsWebSocketUpgrade`.
+> - Through `Proxy`, a POST reached the upstream still carrying `Upgrade: websocket`.
+> - Two `Connection` lines got 400, and two `Upgrade` lines 426.
+> - `Connection: x-upgrade` and `Connection: upgraded` got a 101.
+> - An offer on the second `Sec-WebSocket-Extensions` line was missed.
+> - Cookies on a second line were missing.
+>
+> The fix:
+> - **`IsWebSocketUpgrade` requires GET** (done first). This covers the old HEAD exclusion; its comment was rewritten.
+> - **New `headerHasToken(headers, name, token)`** (http.go) applies `hasToken` to every line of a header, without joining them. It is used for `Upgrade` and `Connection` in `IsWebSocketUpgrade` and `performHandshake`, and for `Upgrade` in **`rejectWebSocketRequest`**, which the plan didn't list. Its 400-vs-426 choice read the first `Upgrade` line only, so it would have answered 426 to the very handshakes that are now recognised.
+> - `performHandshake` tries each `Sec-WebSocket-Extensions` line in order; the first acceptable offer wins.
+> - `parseCookies` adds every `Cookie` line to the `http.Header` that net/http parses. It is made only when a line is found, so a request without cookies allocates nothing, as before. P-03 has not landed.
+> - Not changed: keep-alive (`serveConn`) already scans every `Connection` line with `hasToken`.
+>
+> Tests:
+> - `TestUpgradeRequiresGet`
+> - `TestProxyPostWithUpgradeHeadersIsNoHandshake`
+> - `TestWebSocketHandshakeHeaderLists`: 10 wire cases, with the refusal status checked (400 for an incomplete handshake, 426 without `Upgrade: websocket`)
+> - `TestCookiesFromEveryLine`
+>
+> All 7 deliberate breaks were caught: the HEAD-only exclusion, the first line only, a substring match, the first extensions line only, `rejectWebSocketRequest` reading the first line, the first cookie line only, and `performHandshake`'s own `Connection` check reverted. That last one is caught because a two-line `Connection` passes `IsWebSocketUpgrade` and then fails there.
+
 ---
 
 ### R-08 · Concurrency, shutdown & error-path polish · priority low

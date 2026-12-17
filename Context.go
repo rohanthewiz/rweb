@@ -678,14 +678,26 @@ func (ctx *context) parseCookies() {
 	}
 
 	ctx.cookiesParsed = true
-	cookieHeader := ctx.request.Header("Cookie")
-	if cookieHeader == "" {
+
+	// Every Cookie line, not only the first (R-06). RFC 6265 §5.4 has a user
+	// agent send one, but an intermediary may split them, and net/http,
+	// which parses them below, reads every line. A request without the
+	// header (most API calls) costs no allocation: the map is made only
+	// when a line is found.
+	var header http.Header
+	for _, h := range ctx.request.headers {
+		if strings.EqualFold(h.Key, "Cookie") && h.Value != "" {
+			if header == nil {
+				header = make(http.Header, 1)
+			}
+			header.Add("Cookie", h.Value)
+		}
+	}
+	if header == nil {
 		return
 	}
 
 	// parse cookies using net/http for compatibility
-	header := make(http.Header)
-	header.Add("Cookie", cookieHeader)
 	request := http.Request{Header: header}
 
 	cookies := request.Cookies()
@@ -960,21 +972,25 @@ func (ctx *context) upgradeWebSocket(opts WSOptions) (*WSConn, error) {
 // IsWebSocketUpgrade checks if the request is a WebSocket upgrade request.
 // It verifies the presence and values of required WebSocket headers.
 func (ctx *context) IsWebSocketUpgrade() bool {
-	// The opening handshake is a GET (RFC 6455 §4.1). A HEAD now reaches GET
-	// routes, s.WebSocket's included, and must not take the connection over:
-	// it is answered like any GET-route HEAD, with headers and no body.
-	if ctx.request.method == consts.MethodHead {
+	// The opening handshake is a GET (RFC 6455 §4.1), and nothing else is
+	// one, whatever headers it carries. A HEAD reaches GET routes,
+	// s.WebSocket's included, and must not take the connection over: it is
+	// answered like any GET-route HEAD, with headers and no body. A POST
+	// with the handshake headers used to pass here (only HEAD was
+	// excluded), so Proxy took it for a handshake: it kept the upgrade for
+	// the upstream and buffered the body whole, whatever its size, instead
+	// of streaming it (R-06).
+	if ctx.request.method != consts.MethodGet {
 		return false
 	}
 
-	// Check Upgrade header; its token is case-insensitive (RFC 6455 §4.2.1)
-	if !strings.EqualFold(ctx.request.Header("Upgrade"), "websocket") {
-		return false
-	}
-
-	// Check Connection header (case-insensitive contains check)
-	connection := strings.ToLower(ctx.request.Header("Connection"))
-	if !strings.Contains(connection, "upgrade") {
+	// Upgrade and Connection are lists, possibly over several lines, of
+	// case-insensitive tokens (RFC 9110 §7.6.1, §7.8; RFC 6455 §4.2.1):
+	// "Connection: keep-alive" then "Connection: Upgrade" is a handshake,
+	// "Connection: x-upgrade" is not. Both used to be read from the first
+	// line only, Connection with a substring test (headerHasToken).
+	if !headerHasToken(ctx.request.headers, "Upgrade", "websocket") ||
+		!headerHasToken(ctx.request.headers, "Connection", "upgrade") {
 		return false
 	}
 

@@ -494,7 +494,7 @@ func resolveWSDuration(d, def time.Duration) time.Duration {
 func rejectWebSocketRequest(ctx Context) error {
 	req := ctx.Request()
 	isHandshakeAttempt := req.Method() == consts.MethodGet &&
-		strings.EqualFold(req.Header("Upgrade"), "websocket")
+		headerHasToken(req.Headers(), "Upgrade", "websocket")
 
 	switch {
 	case !isHandshakeAttempt:
@@ -622,13 +622,13 @@ func originListed(origin, originHost string, allowed []string) (listed, wildcard
 // negotiated (opts.Compression and a client offer this side can honour);
 // subprotocol is the one selected from opts.Subprotocols, "" for none.
 func performHandshake(ctx *context, opts WSOptions) (deflate *wsDeflate, subprotocol string, err error) {
-	// Check for required headers. The Upgrade token is case-insensitive
-	// (RFC 6455 §4.2.1).
-	if !strings.EqualFold(ctx.request.Header("Upgrade"), "websocket") {
+	// Check for required headers, by the same rule as IsWebSocketUpgrade:
+	// tokens of the lists over all their lines (headerHasToken).
+	if !headerHasToken(ctx.request.headers, "Upgrade", "websocket") {
 		return nil, "", errors.New("missing or invalid Upgrade header")
 	}
 
-	if !strings.Contains(strings.ToLower(ctx.request.Header("Connection")), "upgrade") {
+	if !headerHasToken(ctx.request.headers, "Connection", "upgrade") {
 		return nil, "", errors.New("missing or invalid Connection header")
 	}
 
@@ -658,10 +658,21 @@ func performHandshake(ctx *context, opts WSOptions) (deflate *wsDeflate, subprot
 		ctx.response.SetHeader("Sec-WebSocket-Protocol", subprotocol)
 	}
 
+	// Extensions: the offer is a list in preference order, possibly over
+	// several lines (as Sec-WebSocket-Protocol's, selectSubprotocol), so the
+	// lines are tried in order and the first acceptable offer on any of them
+	// wins. Only the first line used to be read, so an offer on a second
+	// line was missed and the connection went uncompressed (R-06).
 	if opts.Compression {
-		if offer, ok := parseDeflateOffer(ctx.request.Header("Sec-WebSocket-Extensions")); ok {
-			ctx.response.SetHeader("Sec-WebSocket-Extensions", offer.response())
-			deflate = newServerDeflate(offer, opts.CompressionLevel)
+		for _, h := range ctx.request.headers {
+			if !strings.EqualFold(h.Key, "Sec-WebSocket-Extensions") {
+				continue
+			}
+			if offer, ok := parseDeflateOffer(h.Value); ok {
+				ctx.response.SetHeader("Sec-WebSocket-Extensions", offer.response())
+				deflate = newServerDeflate(offer, opts.CompressionLevel)
+				break
+			}
 		}
 	}
 	return deflate, subprotocol, nil

@@ -1114,6 +1114,12 @@ not logged as an error: a plain GET or a HEAD gets `426 Upgrade Required` with
 `Sec-WebSocket-Version: 13`, and an incomplete handshake gets 400. A
 cross-origin handshake gets 403 (see Safety Defaults).
 
+A handshake (and `ctx.IsWebSocketUpgrade()`) is a **GET** whose `Upgrade` lists `websocket`
+and whose `Connection` lists `upgrade`, matched as whole tokens over all lines of each
+(v0.5.1+): `Connection: keep-alive` + `Connection: Upgrade` counts, `Connection: x-upgrade`
+does not, and every `Sec-WebSocket-Extensions` line is read for a deflate offer. A POST with
+the handshake headers is an ordinary POST (through `Proxy` too). Every `Cookie` line is read.
+
 An error returned by the handler after the upgrade does not go to the error
 handler (its HTML page could not be sent on a WebSocket). It is logged as
 `[ERR] websocket "<path>" - error: ...`, unless it only reports the session

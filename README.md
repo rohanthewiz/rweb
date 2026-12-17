@@ -603,6 +603,14 @@ defaults are chosen to be safe, and apply to `s.WebSocket` and `ctx.UpgradeWebSo
 | `Subprotocols` | none | The first protocol the client offers that is listed is selected (`ws.Subprotocol()`); with no match, no `Sec-WebSocket-Protocol` is sent. |
 | `Compression` | off | permessage-deflate with clients that offer it. |
 
+A handshake is a GET whose `Upgrade` lists `websocket` and whose `Connection` lists `upgrade`,
+as whole tokens on any of their lines (v0.5.1+): `Connection: keep-alive` and
+`Connection: Upgrade` on two lines is a handshake, `Connection: x-upgrade` is not, and an
+extension offer on a second `Sec-WebSocket-Extensions` line is seen. Before, only the first
+line of each was read, `Connection` by substring, and any method but HEAD counted, so a POST
+carrying the headers went through `Proxy` as a handshake, its body buffered whole.
+`ctx.IsWebSocketUpgrade()` applies the same rule.
+
 Writes, `ws.Close` and the callback setters (`SetPingHandler`, `SetPongHandler`, `OnClose`)
 are safe from any goroutine, also while the handler is blocked in `ReadMessage`. Reading is
 single-owner: a `Close` from a hub never reads alongside the handler's `ReadMessage` (which
