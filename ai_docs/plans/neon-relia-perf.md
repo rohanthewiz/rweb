@@ -2,6 +2,14 @@
 
 Source: full code audit of all production Go files in `rweb`, `core/rtr/`, and `middleware/` (checked against `ai_docs/todo/next-list.md` to exclude completed N-028–N-087 and declined items).
 
+> **Plan complete (2026-12-17).** Every item has a status below:
+> - **Landed:** R-01 to R-08, P-01, P-03, P-04, P-05.
+> - **Declined on measurement** (the 5 % gate):
+>   - P-02, built and measured: 11 → 3 allocations, no time win.
+>   - P-06 and P-07, on their ceilings: about 1 % and 0.2 % at most.
+>
+> Tracked as N-089 in `ai_docs/todo/next-list.md` (closed).
+
 ## Review Notes (2026-12-14)
 
 A second pass checked every finding against the code. All of them point at real code, and the line numbers are close. What the review changed:
@@ -656,3 +664,12 @@ Every item here lands only if interleaved runs show a clear, repeatable time win
 - Replace `strings.IndexByte` inside the inner byte loops of `isValidHeaderKey` and `isValidHostHeader` with `[256]bool` lookup tables.
 
 **Gate:** Keep only if interleaved runs of `BenchmarkKeepAliveBrowser` / `BenchmarkKeepAliveBrowserTLS` show a clear, repeatable win (consistent with the bar applied in N-044).
+
+> **Status (2026-12-17): declined (measured ceiling), not built.**
+>
+> **Ceiling:** a CPU profile of `BenchmarkKeepAliveBrowser` (15 s, 635 k requests, 11.67 s of samples) puts everything P-07 would speed up at about 0.2 % of the process's CPU per request:
+> - `strings.EqualFold` (the header-loop comparisons): 1 sample, 0.086 %.
+> - `isValidHeaderKey`, `isValidHostHeader` and `request.Header`: inlined, no samples of their own.
+> - `serveConn`'s whole flat time: 0.086 %.
+>
+> A 5 s profile agreed (0.22 % each, 1 sample in 446). Even removing that work entirely could not clear 5 %. Most of a round trip is syscalls (`syscall.rawsyscalln` 75 % of samples). N-044 found the same when cutting the head's allocations. Nothing was changed.
