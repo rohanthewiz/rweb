@@ -59,6 +59,10 @@ type fsFile struct {
 	// compresses or the copy would not save a tenth of the size.
 	gz     []byte
 	gzEtag string
+	// hdr are the file headers (Content-Type, Last-Modified, download
+	// headers), worked out once here, as the file's name and time are
+	// fixed: every response sets them as they are (P-01).
+	hdr fileHeaders
 }
 
 // fsTree is what a StaticFS route serves: its files and directories, by
@@ -246,8 +250,14 @@ func (s *Server) staticFS(reqDir string, fsys fs.FS, nbrOfTokensToStrip int, opt
 }
 
 // serveFSFile picks the body of f to send and hands it to serveBody.
+//
+// The body goes to serveBody as data, not as a reader: a small file then
+// goes out in the header block's Write, and none costs a reader per
+// request (sendFileBytes). It used to be a bytes.NewReader of the file,
+// made and then dropped for a second one of the gzip copy, and passed to
+// Stream, which kept the header block on a Write of its own.
 func serveFSFile(ctx Context, f *fsFile, name, cacheControl string) error {
-	body := fileBody{content: bytes.NewReader(f.body), size: int64(len(f.body)), modTime: f.modTime, etag: f.etag}
+	body := fileBody{data: f.body, size: int64(len(f.body)), modTime: f.modTime, etag: f.etag, hdr: &f.hdr}
 	if f.gz != nil {
 		// Set before serveBody, so a 304 carries it too: a cache must
 		// know that the next client's Accept-Encoding may get it a
@@ -260,8 +270,7 @@ func serveFSFile(ctx Context, f *fsFile, name, cacheControl string) error {
 		// fileBody.encoding.
 		ranged := req.Method() == consts.MethodGet && req.Header(consts.HeaderRange) != ""
 		if !ranged && acceptsGzip(req.Header(consts.HeaderAcceptEncoding)) {
-			body = fileBody{content: bytes.NewReader(f.gz), size: int64(len(f.gz)),
-				modTime: f.modTime, etag: f.gzEtag, encoding: "gzip"}
+			body.data, body.size, body.etag, body.encoding = f.gz, int64(len(f.gz)), f.gzEtag, "gzip"
 		}
 	}
 	return serveBody(ctx, body, name, cacheControl)
@@ -334,7 +343,8 @@ func loadFSTree(fsys fs.FS, base string) (*fsTree, error) {
 		if err != nil {
 			return err
 		}
-		tree.files[name] = &fsFile{body: b, etag: contentETag(b, ""), modTime: info.ModTime()}
+		tree.files[name] = &fsFile{body: b, etag: contentETag(b, ""), modTime: info.ModTime(),
+			hdr: newFileHeaders(path.Base(name), info.ModTime())}
 		return nil
 	})
 	if err != nil {
@@ -354,7 +364,7 @@ func loadFSTree(fsys fs.FS, base string) (*fsTree, error) {
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			if gz := gzipBytes(f.body); len(gz) <= len(f.body)-len(f.body)/10 {
-				f.gz, f.gzEtag = gz, contentETag(f.body, "-gzip")
+				f.gz, f.gzEtag = gz, variantETag(f.etag, "-gzip")
 			}
 		}()
 	}
@@ -398,4 +408,12 @@ func gzipBytes(b []byte) []byte {
 func contentETag(b []byte, suffix string) string {
 	sum := sha256.Sum256(b)
 	return `"` + hex.EncodeToString(sum[:16]) + suffix + `"`
+}
+
+// variantETag is contentETag(b, suffix) from contentETag(b, ""), the tag
+// the file already has: the suffix goes inside the closing quote. The gzip
+// copy's tag is made this way, so the file is hashed once, not once more
+// for each copy.
+func variantETag(etag, suffix string) string {
+	return etag[:len(etag)-1] + suffix + `"`
 }

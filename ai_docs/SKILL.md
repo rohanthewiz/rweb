@@ -782,6 +782,10 @@ s.StaticFSWithOptions("/static/v-"+hash+"/", sub, 2, rweb.StaticOptions{
   `Content-Encoding: gzip`, its own ETag (`"<hash>-gzip"`) and no `Accept-Ranges`. Every
   response for such a file carries `Vary: Accept-Encoding` (added beside any Vary already
   set).
+- Sent from memory (v0.5.1+): a body up to 8 KB rides in the headers' write (one syscall
+  / TLS record), a larger one is written straight from the held bytes, and the file
+  headers are computed once per file. A middleware reading `Body()` after `Next()` gets
+  its own copy as before; changing it never changes the file.
 - Body-rewriting middleware must leave a response with a `Content-Encoding` alone; the
   critical CSS middleware does, so a StaticFS page reaches a browser without inlined CSS.
 - A nil FS, a directory the kept tokens don't name, or an `SPAFallback` naming no file is

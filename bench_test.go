@@ -10,6 +10,9 @@ package rweb
 //	plain TCP     KeepAliveHello     KeepAliveJSON      KeepAliveBrowser     KeepAliveBodyCap         KeepAliveChunked
 //	TLS           KeepAliveHelloTLS  KeepAliveJSONTLS   KeepAliveBrowserTLS  KeepAliveBodyCapTLS      KeepAliveChunkedTLS
 //
+// KeepAliveStaticFS (plain and TLS) serves small embedded assets from
+// StaticFS, gzipped, identity and 304 (static_fs_bench_test.go).
+//
 // KeepAliveUpload (plain TCP; 4 KB, 64 KB, 1 MB sized and 1 MB chunked)
 // POSTs a body the handler reads whole with Body(), for the cost of
 // buffering request bodies.
@@ -289,6 +292,14 @@ func readFirstResponse(b *testing.B, conn net.Conn) int {
 	for {
 		if end := bytes.Index(got, []byte("\r\n\r\n")); end >= 0 {
 			head := string(got[:end])
+			if strings.HasPrefix(head, "HTTP/1.1 304 ") {
+				// A 304 is its head alone (no Content-Length, no body): the
+				// revalidation variants of BenchmarkKeepAliveStaticFS.
+				if len(got) > end+4 {
+					b.Fatalf("more than one response arrived (%d bytes, expected %d)", len(got), end+4)
+				}
+				return end + 4
+			}
 			if !strings.HasPrefix(head, "HTTP/1.1 200 ") {
 				b.Fatalf("benchmark request not answered 200:\n%s", head)
 			}

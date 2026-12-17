@@ -3522,7 +3522,17 @@ func (s *Server) writeBodyStream(ctx *context, respWriter io.Writer) {
 	// sendfile tracks the file offset across calls).
 	var n int64
 	var err error
-	if dw, ok := respWriter.(*deadlineWriter); ok {
+	if m, ok := r.(*memoryStream); ok {
+		// Bytes already in memory (sendFileBytes): one Write from the
+		// slice, no copy buffer. Under a write timeout respWriter is the
+		// deadlineWriter, whose Write cuts it into writeSlice pieces and
+		// renews the deadline before each, as the loop below does for a
+		// file. min keeps to size, though sendFileBytes always makes the
+		// two equal.
+		var k int
+		k, err = respWriter.Write(m.b[:min(int64(len(m.b)), size)])
+		n = int64(k)
+	} else if dw, ok := respWriter.(*deadlineWriter); ok {
 		for n < size && err == nil {
 			_ = dw.conn.SetWriteDeadline(time.Now().Add(dw.d))
 			var k int64

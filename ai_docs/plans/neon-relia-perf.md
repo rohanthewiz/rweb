@@ -428,6 +428,37 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 
 **Benchmark:** add `BenchmarkStaticFSKeepAlive` (plain + TLS, small CSS/JS gzipped + 304) and compare before/after ns/op, B/op, allocs/op.
 
+> **Status (2026-12-17): done**, plus one fix beyond the plan.
+>
+> **Changes:**
+> - `cachedDateValue`: `dateLine.value` is formatted together with the line, and `currentDate` is shared with `appendDateLine`.
+> - `fileHeaders`: `newFileHeaders`/`set` split out of `setFileHeaders`, which now calls them. `fsFile.hdr` is computed at load.
+> - `variantETag`: the gzip tag is made without a second hash.
+> - `fileBody.data` + `sendFileBytes`. A body that fits `coalesceBodyMax` (counting what the body already holds) is **copied** into the pooled response body, so it is coalesced with the head. It is never aliased: `Clean` truncates and reuses that buffer, and middleware may rewrite it.
+> - **Beyond the plan:** a body over the cap is now a `memoryStream`, which `writeBodyStream` writes in one Write from the slice.
+>   - Through `Stream`, a `bytes.Reader` went to `io.CopyN`, whose `LimitedReader` hides `WriterTo`. `io.Copy` therefore allocated a buffer of up to 32 KB per response, and the bytes went out in 32 KB Writes.
+>   - Under a write timeout, `deadlineWriter.Write` already slices by `writeSlice`.
+>
+> **Tests** (`write_coalesce_test.go`):
+> - `TestStaticFSSmallFileOneWrite`: gzip, identity, range, HEAD, 304, an 80 KB file and its HEAD, each with and without `WriteTimeout`. It failed before: small bodies took 2 Writes, and the 80 KB file took `[32768 32768 16384]`.
+> - `TestStaticFSBodyNotShared`: middleware scribbles over the body in place, for a small and a large file.
+> - `TestSendFileBytesReplacesPendingStream`.
+> - `TestCachedDateValue` (response_head_test.go).
+>
+> **Breaks:** 14 deliberate breaks, all caught after one test was added. The pending-stream drop slipped past the first run and now has its own test.
+>
+> **Benchmark** (new `BenchmarkKeepAliveStaticFS` in `static_fs_bench_test.go`: CSS 7.5 KB / gzip 1.3 KB, JS 53 KB / gzip 3 KB; `readFirstResponse` now accepts a 304). Medians of 8 interleaved rounds, `old.test` built at `b86ee00` with the same benchmark, load average 8–15. Each cell is ns/op, then cpu-ns/op:
+>
+> | case | plain | TLS | B/op plain | allocs plain |
+> | --- | --- | --- | --- | --- |
+> | css-gzip | −17.5 % / −9.5 % | −7.5 % / −8.1 % | 1592 → 120 | 15 → 8 |
+> | css | −19.3 % / −15.8 % | −15.5 % / −13.4 % | 8432 → 96 | 13 → 7 |
+> | js-gzip | −15.9 % / −9.7 % | −9.8 % / −14.1 % | 3376 → 104 | 15 → 8 |
+> | js (53 KB) | −16.9 % / −28.0 % | −7.0 % / −18.7 % | 33000 → 104 | 13 → 8 |
+> | css-304 | −4.4 % / −5.5 % | +0.4 % / −1.0 % | 240 → 160 | 10 → 8 |
+>
+> The 304s only lose a reader and the date formatting, so they move little; on TLS they are flat. Hello, Browser and Chunked, plain and TLS, are within ±3 % (noise; allocations unchanged). An earlier 6-round run under a load average of 30–137 had TLS rows swinging ±14 % both ways, so it was discarded.
+
 ---
 
 ### P-04 · Eliminate per-chunk string allocation in `writeChunkedBody` · impact low

@@ -13,12 +13,15 @@ package rweb
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -293,3 +296,154 @@ func TestCoalescedRespBufKeptByClean(t *testing.T) {
 		t.Fatalf("respBuf capacity %d after Clean, want %d kept", c, grown)
 	}
 }
+
+// A small StaticFS file is held in memory, so it goes out as a small body
+// does: in the header block's Write (P-01). It used to be handed to Stream
+// as a bytes.Reader, which kept the header block on its own, so every
+// small asset cost two syscalls on plain TCP and two records on TLS. A
+// file over coalesceBodyMax still follows the header block, as any large
+// body does, in one Write from the file's bytes: through Stream it was
+// copied through io.Copy's buffer, a fresh one per response, in 32 KB
+// Writes.
+func TestStaticFSSmallFileOneWrite(t *testing.T) {
+	css := []byte(strings.Repeat(".card { margin: 0 auto; padding: 4px 8px; }\n", 60)) // ~2.6 KB, gzips well
+	big := make([]byte, 10*coalesceBodyMax)                                            // past io.Copy's 32 KB buffer
+	for i := range big {
+		big[i] = byte(i * 7 % 251) // .bin: a type StaticFS never compresses
+	}
+	fsys := fstest.MapFS{"app.css": {Data: css}, "big.bin": {Data: big}}
+	// With a WriteTimeout the response goes through deadlineWriter, which
+	// cuts a Write into writeSlice pieces: the large body is still one.
+	for _, opts := range []ServerOptions{{}, {WriteTimeout: 5 * time.Second}} {
+		s := NewServer(opts)
+		s.StaticFS("/s/", fsys, 1)
+		addr, logs := serveRecorded(t, s)
+		t.Run("WriteTimeout="+opts.WriteTimeout.String(), func(t *testing.T) {
+			staticFSWrites(t, addr, logs, css, big)
+		})
+	}
+}
+
+func staticFSWrites(t *testing.T, addr string, logs <-chan *writeLog, css, big []byte) {
+
+	req := func(method, path string, extra ...string) string {
+		r := method + " " + path + " HTTP/1.1\r\nHost: t\r\n"
+		for i := 0; i+1 < len(extra); i += 2 {
+			r += extra[i] + ": " + extra[i+1] + "\r\n"
+		}
+		return r + "\r\n"
+	}
+	tag := contentETag(css, "")
+
+	for _, tc := range []struct {
+		name, method, raw string
+		wantStatus        int
+		wantBody          []byte // after decoding a gzip body
+		gzip              bool
+		oneWrite          bool
+	}{
+		{"gzip copy", "GET", req("GET", "/s/app.css", "Accept-Encoding", "gzip"), 200, css, true, true},
+		{"identity", "GET", req("GET", "/s/app.css"), 200, css, false, true},
+		{"range", "GET", req("GET", "/s/app.css", "Range", "bytes=10-109"), 206, css[10:110], false, true},
+		{"head", "HEAD", req("HEAD", "/s/app.css"), 200, nil, false, true},
+		{"304", "GET", req("GET", "/s/app.css", "If-None-Match", tag), 304, nil, false, true},
+		{"over the cap", "GET", req("GET", "/s/big.bin"), 200, big, false, false},
+		{"head over the cap", "HEAD", req("HEAD", "/s/big.bin"), 200, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, resp, writes := recordedRoundTrip(t, addr, logs, tc.method, tc.raw)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			body := wire[headerBlockEnd(wire):]
+			if tc.gzip {
+				if resp.Header.Get("Content-Encoding") != "gzip" {
+					t.Fatalf("Content-Encoding %q, want gzip", resp.Header.Get("Content-Encoding"))
+				}
+				body = gunzip(t, body)
+			}
+			if !bytes.Equal(body, tc.wantBody) {
+				t.Errorf("body is %d bytes, want %d", len(body), len(tc.wantBody))
+			}
+			if tc.method == "HEAD" && resp.ContentLength != int64(len(css)) && resp.ContentLength != int64(len(big)) {
+				t.Errorf("HEAD Content-Length %d, want the file's", resp.ContentLength)
+			}
+			sizes := writeSizes(writes)
+			switch {
+			case tc.oneWrite && len(writes) != 1:
+				t.Errorf("sent in %d Writes %v, want one", len(writes), sizes)
+			case !tc.oneWrite && (len(writes) != 2 || headerBlockEnd(writes[0]) != len(writes[0])):
+				t.Errorf("Writes %v: want the header block alone, then the body in one", sizes)
+			}
+		})
+	}
+}
+
+// The in-memory body is a copy of the file, not the file: a middleware that
+// rewrites the response body in place after Next() changes that response
+// alone. Were the pooled body to alias the fsFile's bytes, the scribble
+// would be served to every later request for the file (and Clean would
+// let the next request's Write append over it).
+func TestStaticFSBodyNotShared(t *testing.T) {
+	css := []byte(strings.Repeat("body { color: #333; }\n", 20))
+	s := NewServer()
+	s.Use(func(ctx Context) error {
+		err := ctx.Next()
+		if ctx.Request().Header("X-Scribble") != "" {
+			b := ctx.Response().Body()
+			for i := range b {
+				b[i] = 'X'
+			}
+		}
+		return err
+	})
+	// big is over coalesceBodyMax: a memoryStream, which Body() reads into
+	// the response's own buffer.
+	// Counted lines, so a reader that lost or repeated a piece shows.
+	var bigB strings.Builder
+	for i := 0; bigB.Len() < 2*coalesceBodyMax; i++ {
+		fmt.Fprintf(&bigB, "line %d\n", i)
+	}
+	big := []byte(bigB.String())
+	s.StaticFS("/s/", fstest.MapFS{"a.css": {Data: css}, "big.bin": {Data: big}}, 1)
+
+	for _, f := range []struct {
+		path string
+		data []byte
+	}{{"/s/a.css", css}, {"/s/big.bin", big}} {
+		scribbled := s.Request("GET", f.path, []Header{{Key: "X-Scribble", Value: "1"}}, nil)
+		if want := bytes.Repeat([]byte("X"), len(f.data)); !bytes.Equal(scribbled.Body(), want) {
+			t.Fatalf("%s: the middleware's own response is %d bytes, not all X", f.path, len(scribbled.Body()))
+		}
+		for i := range 3 {
+			if r := s.Request("GET", f.path, nil, nil); !bytes.Equal(r.Body(), f.data) {
+				t.Fatalf("%s: request %d after the scribble got %d bytes, not the file", f.path, i, len(r.Body()))
+			}
+		}
+	}
+}
+
+// sendFileBytes replaces a pending stream, as Stream does: the file is the
+// body, and the stream is closed unread rather than sent after it.
+func TestSendFileBytesReplacesPendingStream(t *testing.T) {
+	s := NewServer()
+	pending := &closeRecorder{Reader: strings.NewReader("stale")}
+	s.Get("/x", func(ctx Context) error {
+		_ = Stream(ctx, pending, 5)
+		return sendFileBytes(ctx, []byte("file"))
+	})
+	if r := s.Request("GET", "/x", nil, nil); string(r.Body()) != "file" {
+		t.Errorf("body %q, want the file alone", r.Body())
+	}
+	if !pending.closed.Load() {
+		t.Error("the pending stream was not closed")
+	}
+}
+
+// closeRecorder is a stream that notes being closed.
+type closeRecorder struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error { c.closed.Store(true); return nil }

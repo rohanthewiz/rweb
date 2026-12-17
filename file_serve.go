@@ -33,6 +33,7 @@ package rweb
 // from the file's current offset.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"math"
@@ -144,9 +145,15 @@ func serveFile(ctx Context, f *os.File, info os.FileInfo, name, cacheControl str
 type fileBody struct {
 	// content is read from its start, or seeked to a range's first byte.
 	// It is closed, if it is an io.Closer, once sent or, for a bodiless
-	// answer, before serveBody returns.
+	// answer, before serveBody returns. Nil when data is set.
 	content io.ReadSeeker
-	size    int64
+	// data is the whole body when it is held in memory (StaticFS), in
+	// place of content: a range is then a slice of it, and a small body
+	// goes into the response's own buffer, so it rides in the header
+	// block's Write (sendFileBytes). Read only: it is shared by every
+	// request for the file.
+	data []byte
+	size int64
 	// modTime is the zero time when it is not known (an embed.FS has
 	// none): then there is no Last-Modified, and the date conditions
 	// (If-Modified-Since, If-Unmodified-Since) are ignored, as RFC 9110
@@ -161,6 +168,10 @@ type fileBody struct {
 	// request that has one, and the encoded response does not advertise
 	// Accept-Ranges.
 	encoding string
+	// hdr holds the file headers worked out once for this body (StaticFS,
+	// when it loads the tree); nil to work them out from the name and
+	// modTime passed to serveBody, per response (setFileHeaders).
+	hdr *fileHeaders
 }
 
 // closeContent closes c when it is an io.Closer (an *os.File); a reader
@@ -187,7 +198,7 @@ func serveBody(ctx Context, body fileBody, name, cacheControl string) error {
 		// (RFC 9110 §15.4.5): Date, ETag, and Cache-Control when the 200
 		// would have had one. Last-Modified is left out: with an ETag
 		// present it adds nothing, and the RFC asks for no other metadata.
-		res.SetHeader(consts.HeaderDate, time.Now().UTC().Format(http.TimeFormat))
+		res.SetHeader(consts.HeaderDate, cachedDateValue(time.Now()))
 		res.SetHeader(consts.HeaderETag, etag)
 		if cacheControl != "" {
 			res.SetHeader(consts.HeaderCacheControl, cacheControl)
@@ -221,7 +232,11 @@ func serveBody(ctx Context, body fileBody, name, cacheControl string) error {
 		return nil
 	}
 
-	setFileHeaders(ctx, name, modTime)
+	if body.hdr != nil {
+		body.hdr.set(ctx)
+	} else {
+		setFileHeaders(ctx, name, modTime)
+	}
 	res.SetHeader(consts.HeaderETag, etag)
 	if body.encoding == "" {
 		// Advertised on every file response, 200 included, so that a media
@@ -238,15 +253,86 @@ func serveBody(ctx Context, body fileBody, name, cacheControl string) error {
 	}
 
 	if ranged == rangeSatisfiable {
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			closeContent(f)
-			return err
+		if body.data == nil {
+			if _, err := f.Seek(start, io.SeekStart); err != nil {
+				closeContent(f)
+				return err
+			}
 		}
 		res.SetHeader(consts.HeaderContentRange, "bytes "+strconv.FormatInt(start, 10)+"-"+
 			strconv.FormatInt(start+length-1, 10)+"/"+strconv.FormatInt(size, 10))
 		ctx.SetStatus(consts.StatusPartialContent)
 	}
+	if body.data != nil {
+		return sendFileBytes(ctx, body.data[start:start+length])
+	}
 	return Stream(ctx, f, length)
+}
+
+// sendFileBytes sends b, all or a span of a file held in memory, as the
+// response body, after whatever the body already holds (as Stream would).
+//
+// A small one is copied into the response's own buffer: writeResponse
+// then sends it in the header block's Write (coalesceBodyMax), one syscall
+// on plain TCP and one record on TLS where a stream costs two, and with no
+// reader to allocate. Copied, never aliased: the pooled buffer is
+// truncated and appended to by the next request on this context (Clean,
+// Write), and a middleware may rewrite it in place after Next(), either of
+// which would change the file for every later request.
+//
+//	len(body)+len(b) <= coalesceBodyMax   copy into body    [ head | body ]       one Write
+//	larger                                 memoryStream b    [ head ] [ body ]    two
+//
+// A larger one is not copied: the copy would buy nothing (writeResponse
+// sends a body over the cap on its own Write anyway), would cost a memmove
+// the size of the file, and would leave the pooled buffer that large until
+// Clean (up to maxRetainedBuf). The cap is the one N-042 measured: past
+// 16 KB, copying into one write lost 6-25 % on plain TCP. It becomes the
+// pending stream instead, a memoryStream, which writeBodyStream writes in
+// one Write straight from b.
+//
+// A pending stream is dropped first, as Stream replaces one. A Response
+// that is not ours (a foreign implementation behind Context) gets a
+// bytes.Reader through Stream, whose fallback buffers it.
+func sendFileBytes(ctx Context, b []byte) error {
+	res, ok := ctx.Response().(*response)
+	if !ok {
+		return Stream(ctx, bytes.NewReader(b), int64(len(b)))
+	}
+	if len(res.body)+len(b) <= coalesceBodyMax {
+		res.closeBodyStream()
+		res.body = append(res.body, b...)
+		return nil
+	}
+	res.setBodyStream(&memoryStream{b: b}, int64(len(b))) // replaces a pending stream
+	return nil
+}
+
+// memoryStream is a sized body stream over bytes already in memory, read
+// only (a StaticFS file over coalesceBodyMax, from sendFileBytes; its size
+// is always len(b)). writeBodyStream writes b to the conn in one Write.
+//
+// A bytes.Reader handed to Stream, which this replaces, went through
+// io.CopyN: its io.LimitedReader hides the reader's WriterTo, and the conn
+// finds no file in it for sendfile, so io.Copy made a buffer of up to
+// 32 KB for every response and copied the file through it, in 32 KB
+// Writes, though the bytes were in memory all along (P-01).
+//
+// Read is for everything else that takes a stream: materializeBody, when
+// a middleware reads the body after Next(), copies out of it as from any
+// reader. It is not an io.Closer, so a HEAD (or a replaced stream) just
+// drops it.
+type memoryStream struct {
+	b []byte // what is left to read; never written to
+}
+
+func (m *memoryStream) Read(p []byte) (int, error) {
+	if len(m.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, m.b)
+	m.b = m.b[n:]
+	return n, nil
 }
 
 // checkPreconditions evaluates the request's conditional headers against

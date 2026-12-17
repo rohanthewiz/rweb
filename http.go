@@ -380,6 +380,11 @@ func appendStatusLine(b []byte, code int) []byte {
 type dateLine struct {
 	unix int64
 	line []byte
+	// value is the date alone, for code that sets Date as a header rather
+	// than appending the line (file responses, which a synthetic
+	// s.Request reads back from the header list). Formatted with line,
+	// once a second, so setting it costs no allocation.
+	value string
 }
 
 // cachedDateLine is the most recently formatted Date line, shared by every
@@ -405,15 +410,32 @@ var cachedDateLine atomic.Pointer[dateLine]
 // IMF-fixdate (http.TimeFormat) is fixed-width, so every response's head
 // keeps the same length from one second to the next.
 func appendDateLine(b []byte, now time.Time) []byte {
+	return append(b, currentDate(now).line...)
+}
+
+// cachedDateValue is the Date header's value for now (IMF-fixdate), from
+// the same per-second cache as appendDateLine: what setFileHeaders and a
+// file's 304 send, which used to format the time (and allocate a string)
+// for every response.
+func cachedDateValue(now time.Time) string {
+	return currentDate(now).value
+}
+
+// currentDate returns the cached Date for now's second, formatting and
+// storing a new one when the second has moved on (see appendDateLine for
+// why a race here is harmless).
+func currentDate(now time.Time) *dateLine {
 	sec := now.Unix()
 	if d := cachedDateLine.Load(); d != nil && d.unix == sec {
-		return append(b, d.line...)
+		return d
 	}
-	line := make([]byte, 0, len(consts.HeaderDate)+len(consts.ColonSpace)+len(http.TimeFormat)+len(consts.CRLF))
+	prefix := len(consts.HeaderDate) + len(consts.ColonSpace)
+	line := make([]byte, 0, prefix+len(http.TimeFormat)+len(consts.CRLF))
 	line = append(line, consts.HeaderDate...)
 	line = append(line, consts.ColonSpace...)
 	line = now.UTC().AppendFormat(line, http.TimeFormat)
 	line = append(line, consts.CRLF...)
-	cachedDateLine.Store(&dateLine{unix: sec, line: line})
-	return append(b, line...)
+	d := &dateLine{unix: sec, line: line, value: string(line[prefix : len(line)-len(consts.CRLF)])}
+	cachedDateLine.Store(d)
+	return d
 }

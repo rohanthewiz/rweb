@@ -121,3 +121,25 @@ func TestAppendDateLineCachesPerSecond(t *testing.T) {
 		t.Errorf("non-UTC time: %q", c)
 	}
 }
+
+// cachedDateValue is the line's value from the same cache: what a file
+// response sets as its Date header, with no allocation within the second
+// (P-01; it was time.Now().UTC().Format per response).
+func TestCachedDateValue(t *testing.T) {
+	t0 := time.Date(2026, 11, 14, 23, 31, 5, 100, time.UTC)
+	if v := cachedDateValue(t0); v != "Sat, 14 Nov 2026 23:31:05 GMT" {
+		t.Fatalf("value %q", v)
+	}
+	later := t0.Add(800 * time.Millisecond)
+	if allocs := testing.AllocsPerRun(100, func() { _ = cachedDateValue(later) }); allocs != 0 {
+		t.Errorf("%v allocations per call within one second, want none", allocs)
+	}
+	// Line and value come from one entry, so they never disagree.
+	next := t0.Add(time.Second)
+	if v, l := cachedDateValue(next), string(appendDateLine(nil, next)); l != "Date: "+v+"\r\n" {
+		t.Errorf("value %q, line %q", v, l)
+	}
+	if _, err := http.ParseTime(cachedDateValue(time.Now())); err != nil {
+		t.Errorf("value does not parse as an HTTP date: %v", err)
+	}
+}

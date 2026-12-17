@@ -263,6 +263,9 @@ registered, and does the per-file work there:
   `Accept-Encoding` admits gzip gets it, with `Content-Encoding: gzip`; every response for
   such a file carries `Vary: Accept-Encoding`. A request with a `Range` gets the file's own
   bytes.
+- **Sent from memory** (v0.5.1+): a body of up to 8 KB (most gzip copies) goes out in the
+  same write as its headers, one syscall or TLS record, and a larger one is written
+  straight from the held bytes; the headers are worked out once per file, at registration.
 
 ```go
 //go:embed static

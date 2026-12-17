@@ -43,44 +43,86 @@ func HTML(ctx Context, body string) error {
 // including headers necessary for each specific file category.
 // If modTime is provided (non-zero), sets Last-Modified header for better caching.
 func setFileHeaders(ctx Context, filename string, modTime time.Time) {
-	mimeType, isTextBased, isDownloadable := fileType(filename)
+	h := newFileHeaders(filename, modTime)
+	h.set(ctx)
+}
 
-	// Set Content-Type header with charset for text-based content
+// fileHeaders are the values of a file's headers that follow from its name
+// and modification time alone. setFileHeaders works them out per response;
+// StaticFS works them out once per file when it loads the tree (fsFile.hdr)
+// and serves every response from them, as the name and time of a file held
+// in memory never change. The split is what lets StaticFS skip fileType,
+// the charset concatenation and the Last-Modified formatting (an allocation
+// each) on every request (P-01).
+type fileHeaders struct {
+	contentType  string // with "; charset=utf-8" for a text type
+	lastModified string // "" for a zero modTime: no Last-Modified
+	download     bool   // offered as a download: the headers below
+	disposition  string // Content-Disposition, for a download
+	xFilename    string // x-filename, for a download
+}
+
+// newFileHeaders works out the header values for a file of this name and
+// modification time.
+func newFileHeaders(filename string, modTime time.Time) fileHeaders {
+	mimeType, isTextBased, isDownloadable := fileType(filename)
+	h := fileHeaders{contentType: mimeType, download: isDownloadable}
+
+	// Content-Type gets the charset for text-based content
 	if isTextBased {
-		ctx.Response().SetHeader(consts.HeaderContentType, mimeType+"; "+consts.CharsetUTF8)
-	} else {
-		ctx.Response().SetHeader(consts.HeaderContentType, mimeType)
+		h.contentType = mimeType + "; " + consts.CharsetUTF8
 	}
 
-	// Defense-in-depth: keep browsers from MIME-sniffing user-controlled static
-	// content into a script type even when our Content-Type is exactly right.
-	ctx.Response().SetHeader("X-Content-Type-Options", "nosniff")
-
-	// Set Date header (RFC 7231 requirement for origin servers).
+	// Last-Modified only when the modification time is known (non-zero).
+	// It enables conditional requests (If-Modified-Since) for better caching.
 	// http.TimeFormat is RFC1123 with the zone hardcoded to "GMT" — HTTP
 	// dates MUST use GMT; time.RFC1123 with a UTC time renders "UTC",
 	// which standard parsers (incl. http.ParseTime) reject.
-	ctx.Response().SetHeader(consts.HeaderDate, time.Now().UTC().Format(http.TimeFormat))
-
-	// Set Last-Modified header if modification time is provided
-	// This enables conditional requests (If-Modified-Since) for better caching
 	if !modTime.IsZero() {
-		ctx.Response().SetHeader(consts.HeaderLastModified, modTime.UTC().Format(http.TimeFormat))
+		h.lastModified = modTime.UTC().Format(http.TimeFormat)
+	}
+
+	// For downloadable files, the name is encoded for each header's reader:
+	// see contentDisposition and headerFileName (file_serve.go).
+	if isDownloadable {
+		h.disposition = contentDisposition(filename)
+		h.xFilename = headerFileName(filename)
+	}
+	return h
+}
+
+// set sets the file headers on ctx's response.
+func (h *fileHeaders) set(ctx Context) {
+	res := ctx.Response()
+	res.SetHeader(consts.HeaderContentType, h.contentType)
+
+	// Defense-in-depth: keep browsers from MIME-sniffing user-controlled static
+	// content into a script type even when our Content-Type is exactly right.
+	res.SetHeader("X-Content-Type-Options", "nosniff")
+
+	// Set Date header (RFC 7231 requirement for origin servers), from the
+	// per-second cache writeResponse's own Date line comes from, so it is
+	// the same IMF-fixdate (GMT) value at no formatting cost. Set here,
+	// rather than left to writeResponse, so a synthetic s.Request reads it
+	// back from the header list as it always has.
+	res.SetHeader(consts.HeaderDate, cachedDateValue(time.Now()))
+
+	// Set Last-Modified header if the modification time is known
+	if h.lastModified != "" {
+		res.SetHeader(consts.HeaderLastModified, h.lastModified)
 	}
 
 	// For downloadable files, add additional headers to prompt download.
-	// The name is encoded for each header's reader: see contentDisposition
-	// and headerFileName (file_serve.go).
-	if isDownloadable {
-		ctx.Response().SetHeader(consts.HeaderContentDisposition, contentDisposition(filename))
-		ctx.Response().SetHeader("x-filename", headerFileName(filename))
+	if h.download {
+		res.SetHeader(consts.HeaderContentDisposition, h.disposition)
+		res.SetHeader("x-filename", h.xFilename)
 		// These headers help ensure proper download behavior across browsers
-		ctx.Response().SetHeader("Content-Description", "File Transfer")
-		ctx.Response().SetHeader("Content-Transfer-Encoding", "binary")
-		ctx.Response().SetHeader(consts.HeaderExpires, "0")
-		ctx.Response().SetHeader(consts.HeaderCacheControl, "must-revalidate")
-		ctx.Response().SetHeader(consts.HeaderPragma, "public")
-		ctx.Response().SetHeader(consts.HeaderAccessControlExposeHeaders, "x-filename")
+		res.SetHeader("Content-Description", "File Transfer")
+		res.SetHeader("Content-Transfer-Encoding", "binary")
+		res.SetHeader(consts.HeaderExpires, "0")
+		res.SetHeader(consts.HeaderCacheControl, "must-revalidate")
+		res.SetHeader(consts.HeaderPragma, "public")
+		res.SetHeader(consts.HeaderAccessControlExposeHeaders, "x-filename")
 	}
 }
 
