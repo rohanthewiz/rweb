@@ -90,6 +90,14 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - Add cases to `proxy_test.go`: `GET /api/../secret` against `Proxy("/api", target+"/v1", 1)` stays under `/v1/secret` (or returns 400/404); `Proxy("/api/", target+"/v1", 1)` handles `GET /api` as `/v1` and `GET /api/x` as `/v1/x`.
 
+> **Status (2026-12-17): done.** Both bugs were reproduced over the wire first: `/api/../secret` went upstream as `/secret`, `/keep/../secret` (0 tokens removed) as `/keep/secret`, and `GET /api` on a `"/api/"` prefix as `/v1/api`.
+> - **Prefix:** `strings.Trim(path.Clean("/"+p), "/")`, the form the routes are registered under, so `"/api/"`, `"api"` and `"/api"` are one prefix.
+> - **Path:** new `proxyRestPath` (proxy.go). It strips the prefix anchored at the start and on a segment boundary, then resolves dot segments inside the client's part alone, before `path.Join`. A `..` that would climb above the prefix gets **400** and nothing is sent.
+> - **Refuse, not clamp:** the request names a resource outside the route (nginx would hand the normalized `/admin` to another location), and rweb does not route a request twice. Browsers and curl resolve dot segments before sending, so only crafted requests are affected.
+> - **`%2e` counts as `.`** (RFC 3986 §2.3, §6.2.2.2), so an upstream that decodes before resolving is held to the base too. This differs from the review note above: nginx resolves `%2e` as well when `proxy_pass` has a URI part, since it matches and maps the normalized URI. Only whole dot segments are recognized (`dotSegment`): other segments, `a%2eb` and `%2F` included, go upstream byte for byte. An upstream that decodes `%2F` into `/` before resolving is outside RFC 3986, and has to guard that itself.
+> - **Cost:** paths without a dot segment take one scan and no allocation; the rest goes to `path.Join` as before.
+> - **Tests:** `proxy_path_test.go` (wire: in-route resolution incl. encoded dots and untouched escapes, 12 refused climbs with nothing reaching the upstream, a root proxy, trailing-slash prefixes, a group proxy); `proxy_path_internal_test.go` (`dotSegment`, `proxyRestPath`). Six deliberate breaks each caught: no `%2e`, clamping, the old `TrimPrefix`, no resolve pass, an empty segment counted as a level, and no early exit for `...` in `dotSegment`.
+
 ---
 
 ### R-01 · Zero-bandwidth OOM DoS via untrusted wire-length pre-allocation · priority high (body) / medium (WebSocket) / low (`materializeBody`)

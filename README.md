@@ -224,7 +224,8 @@ func main() {
 	// -Proto and -Host are set (a trusted peer's -Proto and -Host, see TrustedProxies below, are
 	// passed on). An upstream with no response headers within
 	// ProxyResponseHeaderTimeout (WithProxyResponseHeaderTimeout; default 60s) gets a 504, an
-	// unreachable one a 502.
+	// unreachable one a 502. A request whose ".." (or "%2e%2e") climbs above the prefix, such as
+	// /via-proxy/usa/../x, gets a 400 and never reaches the upstream (v0.5.1+).
 	err := s.Proxy("/via-proxy/usa", "http://localhost:8081/proxy-incoming", 1)
 	if err != nil {
 		log.Fatal(err)

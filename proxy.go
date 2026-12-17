@@ -25,6 +25,9 @@ import (
 // One request through the proxy:
 //
 //	client ──► rweb ─────────────────────────────────────────► upstream
+//	           path: the target's base path + the part below the route
+//	           prefix, dot segments resolved inside that part; one that
+//	           climbs above the prefix is a 400 (proxyRestPath)
 //	           request headers: hop-by-hop dropped (Connection and what it
 //	           names, Keep-Alive, TE, Upgrade, ...), X-Forwarded-For/-Proto/
 //	           -Host set; Host = the target's
@@ -327,6 +330,123 @@ func (pr *proxyBodyReader) Close() error {
 	err := pr.body.Close()
 	pr.cancel()
 	return err
+}
+
+// proxyRestPath returns the part of a proxied request's path below the
+// route's prefix, to be joined onto the target's base path, or false when
+// its dot segments climb above the prefix (R-04). p is the raw request path
+// (Request().Path()); pathPrefix is as Server.proxy normalizes it: no slash
+// at either end, "" for a route at the root.
+//
+// The router matches the raw path and resolves nothing, so "/api/../admin"
+// reaches the /api route. The upstream path used to be path.Join(base,
+// rest), and path.Join resolves ".." across the whole result:
+//
+//	route /api → http://up/v1          request /api/../admin
+//	rest "/../admin"    path.Join("/", "/v1", "/../admin") = "/admin"
+//	                                                         ^ outside /v1
+//
+// Dot segments are now resolved inside rest alone, before the join. The
+// walk counts how deep rest stands below the prefix:
+//
+//	rest           segments (depth after each)       result
+//	/a/../b        a 1, .. 0, b 1                    "/b"  → /v1/b
+//	/../admin      .. would be -1                    refused: 400
+//	/a/%2e%2e/b    a 1, %2e%2e 0, b 1                "/b"  → /v1/b
+//	//../x         "" 0, "" 0, .. would be -1        refused ("" is no level:
+//	                                                 path.Clean merges it)
+//
+// A climb above the prefix is refused, not clamped to it: the request names
+// a resource outside this route (nginx normalizes the path before choosing
+// a location, so it would hand "/admin" to another location), and rweb does
+// not route a request twice. Browsers and curl resolve dot segments before
+// sending, so only a crafted request meets the 400.
+//
+// "%2e" counts as "." (RFC 3986 §2.3 and §6.2.2.2: an unreserved character
+// and its escape are the same), so an upstream that decodes before it
+// resolves is held to the base path too. Only whole dot segments are
+// recognized; every other segment goes upstream as the client wrote it,
+// escapes and all: rewriting "a%2eb" to "a.b" would change a raw path an
+// upstream may compare or sign. "%2F" is data, not a separator (RFC 3986
+// §2.2), so "..%2Fx" is one ordinary segment; an upstream that turns "%2F"
+// into "/" before resolving dot segments is outside RFC 3986 and has to
+// guard that itself, as it would behind any proxy that passes paths on.
+//
+// The common path, with no dot segment, is one scan and no allocation; the
+// rest then goes to path.Join as before, which merges "//" and drops a
+// trailing slash, as it always has.
+func proxyRestPath(p, pathPrefix string) (string, bool) {
+	rest := p
+	if pathPrefix != "" {
+		// Anchored at the start and ending on a segment boundary. The
+		// router only sends "/<prefix>" and "/<prefix>/..." here, so the
+		// fallback (the whole path as rest, as the unanchored search this
+		// replaced also did on a miss) is only a guard.
+		if r, ok := strings.CutPrefix(p, "/"+pathPrefix); ok && (r == "" || r[0] == '/') {
+			rest = r
+		}
+	}
+
+	// First pass: is there a dot segment at all, and does one climb out?
+	depth, dots := 0, false
+	for seg := range strings.SplitSeq(rest, "/") {
+		switch dotSegment(seg) {
+		case 1:
+			dots = true
+		case 2:
+			dots = true
+			if depth == 0 {
+				return "", false
+			}
+			depth--
+		default:
+			if seg != "" {
+				depth++
+			}
+		}
+	}
+	if !dots {
+		return rest, true
+	}
+
+	// Second pass, only with dot segments: resolve them here rather than
+	// leave the plain ones to path.Join, since path.Join does not know
+	// "%2e". Kept segments are the client's bytes, unchanged.
+	kept := make([]string, 0, depth)
+	for seg := range strings.SplitSeq(rest, "/") {
+		switch dotSegment(seg) {
+		case 1:
+		case 2:
+			kept = kept[:len(kept)-1] // never empty: the first pass checked
+		default:
+			if seg != "" {
+				kept = append(kept, seg)
+			}
+		}
+	}
+	return "/" + strings.Join(kept, "/"), true
+}
+
+// dotSegment reports what seg is as a dot segment: 1 for ".", 2 for "..",
+// with any of its dots spelled "%2e" or "%2E"; 0 for every other segment
+// ("", "...", "..a", "a.").
+func dotSegment(seg string) int {
+	n := 0
+	for i := 0; i < len(seg); {
+		switch {
+		case seg[i] == '.':
+			i++
+		case seg[i] == '%' && i+2 < len(seg) && seg[i+1] == '2' && seg[i+2]|0x20 == 'e':
+			i += 3
+		default:
+			return 0
+		}
+		n++
+		if n > 2 { // "..." is an ordinary name
+			return 0
+		}
+	}
+	return n
 }
 
 // proxyRedirect maps a URL the upstream sends back in Location or

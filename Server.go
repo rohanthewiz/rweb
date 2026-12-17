@@ -1167,6 +1167,13 @@ func (s *Server) WebSocketWithOptions(path string, opts WSOptions, handler WebSo
 // If there is a path specified in the target URL, it is appended after the stripped prefix.
 //
 // How a request goes through (v0.3.0+; see proxy.go for the details):
+//   - The upstream path is the target's path after the prefix tokens kept,
+//     then the request path below pathPrefix ("/api", "api" and "/api/"
+//     are one prefix). Dot segments in that part ("." and "..", also spelled
+//     with %2e) are resolved inside it; a request whose ".." would climb
+//     above pathPrefix ("/api/../admin") is answered 400 and never reaches
+//     the upstream, so a route cannot be used to reach the upstream outside
+//     its base path (v0.5.1+).
 //   - The upstream's status, headers and body go to the client as sent, a
 //     3xx included: redirects are not followed by the proxy. An absolute
 //     Location or Content-Location on the target's own host is mapped under
@@ -1221,8 +1228,12 @@ func (s *Server) proxy(pathPrefix string, targetURL string, prefixTokensToRemove
 	urlWithoutPath := tURL.Scheme + "://" + tURL.Host
 	// We will not map to the level of the query string // qry := tURL.RawQuery
 
-	// Normalize path prefix by removing a leading slash
-	pathPrefix = strings.TrimPrefix(pathPrefix, "/")
+	// The prefix in the form the routes below are registered under (they
+	// go through path.Join), without the slashes at either end: "/api/",
+	// "api" and "/api" all become "api", the root "". Only a leading slash
+	// used to be taken off, so "/api/" was looked for in the request path as
+	// "api/" and "GET /api" went upstream as "<base>/api" (R-04).
+	pathPrefix = strings.Trim(path.Clean("/"+pathPrefix), "/")
 
 	// Strip off the left (most significant tokens as those can act as a switch between targets) -- keep the right side tokens here
 	strippedPrefix := pathPrefix
@@ -1251,10 +1262,19 @@ func (s *Server) proxy(pathPrefix string, targetURL string, prefixTokensToRemove
 	hdlr := func(ctx Context) (err error) {
 		ctxReq := ctx.Request()
 
-		// Get the request path minus the prefix, then add back the prefix and the targetPath, minus any dropped tokens
-		pathWoPrefix := ctxReq.Path()
-		if idx := strings.Index(ctxReq.Path(), pathPrefix); idx >= 0 {
-			pathWoPrefix = pathWoPrefix[idx+len(pathPrefix):]
+		// The request path minus the prefix, with its dot segments resolved
+		// inside it (proxyRestPath, proxy.go), goes after the prefix tokens
+		// kept and the target's own path. A path whose ".." would climb
+		// above the prefix is refused here and never reaches the upstream:
+		// joined as it was, it could name anything on the upstream, outside
+		// the base path this route maps to (R-04).
+		pathWoPrefix, ok := proxyRestPath(ctxReq.Path(), pathPrefix)
+		if !ok {
+			if s.options.Debug {
+				s.log.Debug("rweb: proxy path climbs above its prefix", "path", ctxReq.Path())
+			}
+			ctx.SetStatus(consts.StatusBadRequest)
+			return nil
 		}
 
 		proxyURL := urlWithoutPath + path.Join("/", strippedPrefix, tURL.Path, pathWoPrefix)

@@ -1517,6 +1517,15 @@ The upstream call carries the client's request context: a client that disconnect
 cancels the upstream request, and the abandoned request is recorded as 502 without calling the
 error handler (no `[ERR]` log line).
 
+**The upstream path stays under the target's base path** (v0.5.1+). The router does not
+resolve dot segments, so `/api/backend/../admin` reaches the route above. The part of the path
+below the prefix has its `.` and `..` segments (also spelled `%2e`) resolved inside that part
+(`/api/backend/a/../b` → `/b` upstream). A request whose `..` would climb above the prefix gets
+a **400** from the proxy and is never sent: it used to go upstream as `/admin`, outside the
+base path the route maps to. Other segments go as the client wrote them (`a%2eb`, `%2F`
+untouched). A prefix written with a trailing slash (`"/api/backend/"`) is the same prefix as
+without one; `GET /api/backend` used to reach `<target>/api/backend` with it.
+
 From v0.3.0:
 
 - **Redirects are passed through**, not followed: a 3xx from the upstream reaches the client.
