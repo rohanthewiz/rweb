@@ -33,7 +33,22 @@ fmt.Println(data, params)
 data := router.LookupNoAlloc(consts.MethodGet, "/users/42", func(key string, value string) {
 	fmt.Println(key, value)
 })
+
+// Most efficient: append to a slice the caller reuses (no allocation with room in it)
+params := make([]rtr.Parameter, 0, 8)
+data, params = router.LookupAppend(consts.MethodGet, "/users/42", params[:0])
 ```
+
+## Matching
+
+Where routes overlap, a path is matched static first, then `:param`, then `*wildcard`,
+position by position (a depth-first search): `/stats` beside `/static/*path` and `/:page` is
+`/:page`. A `:param` takes one non-empty segment. A lookup reports only the params of the
+route it returns. See the "Matching" comment in Tree.go, and `lookup_match_test.go`, which
+checks every lookup against a matcher written from that rule alone.
+
+The benchmark figures below are from before that matching (2026-12); see the plan
+`ai_docs/plans/neon-relia-perf.md` (R-05) for the cost of the change.
 
 ## Tests
 

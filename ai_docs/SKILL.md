@@ -295,6 +295,29 @@ s.Get("/greet/:name", handler)    // Matches /greet/john, /greet/mary
 s.Get("/greet/city", handler)     // Exact match takes priority for /greet/city
 ```
 
+**Which route matches (v0.5.1+).** Among `:param` and `*wildcard` routes, the one that stays
+static longest wins, position by position, then a `:param`, then a `*wildcard`; a path that
+starts down a static route but does not finish it falls back to the `:param` or `*wildcard`
+beside it:
+
+```go
+s.StaticFiles("/static/", "assets", 1)  // registers /static/*path
+s.Get("/:page", page)
+// GET /static/app.css → StaticFiles;  GET /stats, /s, /static → page (were 404s)
+
+s.Get("/*path", spa)
+s.Get("/users/:id/profile", profile)
+// GET /users/42/profile → profile;  GET /users/42, /users/42/x → spa (/users/42 was a 404)
+```
+
+- A `:param` takes one non-empty segment: `/users//admin` is not `/users/:id` (it used to
+  match with `id = "/admin"`).
+- A handler reached by falling back, and the 404/405 hooks, see only the params of the route
+  that matched: `spa` above gets `path` and no `id` (before, it also got `id=42` from the
+  route that did not match).
+- A route holding the byte 0x00 or 0xFF panics at registration: the router cannot index them,
+  and neither occurs in UTF-8 text.
+
 ### 404, 405 and 501 (v0.3.0+)
 
 A request whose path is routed, but not under its method, gets

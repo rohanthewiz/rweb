@@ -33,6 +33,7 @@ const (
 type treeNode[T any] struct {
 	prefix     string         // The common prefix for this node
 	data       T              // Handler data (zero value if no handler)
+	hasData    bool           // A route ends here: data was set by an Add (see setData)
 	children   []*treeNode[T] // Static path children
 	parameter  *treeNode[T]   // Parameter child (e.g., :id)
 	wildcard   *treeNode[T]   // Wildcard child (e.g., *path)
@@ -69,7 +70,7 @@ func (node *treeNode[T]) split(index int, path string, data T) {
 	// If the path is empty, it means we don't create a 2nd child node.
 	// Just assign the data for the existing node and store a single child node.
 	if path == "" {
-		node.data = data
+		node.setData(data)
 		node.addChild(splitNode)
 		return
 	}
@@ -91,6 +92,7 @@ func (node *treeNode[T]) clone(prefix string) *treeNode[T] {
 	return &treeNode[T]{
 		prefix:     prefix,
 		data:       node.data,
+		hasData:    node.hasData,
 		indices:    node.indices,
 		startIndex: node.startIndex,
 		endIndex:   node.endIndex,
@@ -111,6 +113,7 @@ func (node *treeNode[T]) reset(prefix string) {
 	var empty T
 	node.prefix = prefix
 	node.data = empty    // Clear handler
+	node.hasData = false // No route ends here any more
 	node.parameter = nil // Clear parameter child
 	node.wildcard = nil  // Clear wildcard child
 	node.kind = 0        // Reset to static node
@@ -118,6 +121,22 @@ func (node *treeNode[T]) reset(prefix string) {
 	node.endIndex = 0
 	node.indices = nil  // Clear index mapping
 	node.children = nil // Clear children array
+}
+
+// setData marks the node as the end of a route and stores its data.
+//
+// hasData, not the data's value, is what makes a node a route. Lookup has to
+// tell "a route ends here" from "this is only a junction other routes pass
+// through" (a split point such as "/ab" under /abc and /abd, or "/users/"
+// under /users/:id): on a junction it falls back to the saved wildcard
+// instead of answering with the zero value. T is any type, so the zero value
+// cannot be detected by comparison (a func type is comparable only to nil,
+// and only when T is known); a flag also lets a route's data be the zero
+// value on purpose. Map does not touch the flag, so a transform that turns
+// the zero value into something else does not create routes.
+func (node *treeNode[T]) setData(data T) {
+	node.data = data
+	node.hasData = true
 }
 
 // addChild adds a child tree.
@@ -202,8 +221,9 @@ func (node *treeNode[T]) addTrailingSlash(data T) {
 	}
 
 	node.addChild(&treeNode[T]{
-		prefix: "/",
-		data:   data,
+		prefix:  "/",
+		data:    data,
+		hasData: true,
 	})
 }
 
@@ -221,7 +241,7 @@ func (node *treeNode[T]) append(path string, data T) {
 	// Process the path iteratively until fully consumed
 	for {
 		if path == "" {
-			node.data = data
+			node.setData(data)
 			return
 		}
 
@@ -237,15 +257,16 @@ func (node *treeNode[T]) append(path string, data T) {
 			// Optimization: Reuse current node if it has no prefix yet
 			if node.prefix == "" {
 				node.prefix = path
-				node.data = data
+				node.setData(data)
 				node.addTrailingSlash(data)
 				return
 			}
 
 			// Create static child node
 			child := &treeNode[T]{
-				prefix: path,
-				data:   data,
+				prefix:  path,
+				data:    data,
+				hasData: true,
 			}
 
 			node.addChild(child)
@@ -280,7 +301,7 @@ func (node *treeNode[T]) append(path string, data T) {
 
 			case consts.RuneAsterisk:
 				// Wildcard node - captures everything, no children
-				child.data = data
+				child.setData(data)
 				node.wildcard = child
 				return
 			}
@@ -305,6 +326,7 @@ func (node *treeNode[T]) append(path string, data T) {
 		// This enables /users and /users/ to work identically
 		if child.prefix == "/" {
 			child.data = node.data
+			child.hasData = node.hasData // a route there only if one ends at node
 		}
 
 		node.addChild(child)
@@ -417,6 +439,39 @@ func checkParamName(path string, i int, existing string) {
 		strconv.Quote(path) + ": :" + name + " where an earlier route has :" +
 		existing + ". Routes that share a parameter position share its node, " +
 		"so they must use the same name")
+}
+
+// checkRouteBytes panics when path holds a byte the child index cannot hold:
+// 0x00 or 0xFF.
+//
+// A node finds a child by its first byte through indices, a []uint8 that
+// covers the bytes [startIndex, endIndex), with uint8 bounds:
+//
+//	startIndex == 0   means "no children yet", so a child starting with
+//	                  0x00 is forgotten when the next one is added
+//	endIndex = last + 1 wraps to 0 for a child starting with 0xFF, after
+//	                  which no child of that node is found, and the next
+//	                  addChild sizes indices from the wrapped bound
+//
+// Any byte of a route can become a child's first byte (a later route may
+// split the node there), so the whole route is checked. Without those two
+// bytes, every bound fits: startIndex >= 0x01, endIndex <= 0xFF, at most 254
+// children plus the unused slot 0, so every index fits a uint8 too.
+//
+// Refusing them costs nothing real. NUL is a control byte, which the server
+// refuses in a request line, and 0xFF never occurs in UTF-8, so no route
+// written as text holds it. A request that does carry a raw 0xFF is still
+// looked up safely: it lies outside every node's range. A panic at registration,
+// as checkParamName does, rather than widening the bounds to uint16, which
+// would cost a conversion on every byte compared by lookups.
+func checkRouteBytes(path string) {
+	for i := 0; i < len(path); i++ {
+		if b := path[i]; b == 0x00 || b == 0xFF {
+			panic("rtr: route " + strconv.Quote(path) + " has byte 0x" +
+				strconv.FormatUint(uint64(b), 16) + " at offset " + strconv.Itoa(i) +
+				"; the router cannot index 0x00 or 0xFF (NUL is refused in a request line, and 0xFF is not UTF-8)")
+		}
+	}
 }
 
 // each traverses the tree and calls the given function on every node.

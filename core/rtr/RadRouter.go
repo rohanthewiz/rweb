@@ -93,6 +93,25 @@ func (router *RadixRouter[T]) LookupNoAlloc(method string, path string, addParam
 	return tree.LookupNoAlloc(path, addParameter)
 }
 
+// LookupAppend finds the handler for the given route and appends its
+// parameters to params, returning the extended slice (see Tree.LookupAppend).
+// On a miss, params comes back as given. With room in params, a caller that
+// reuses one slice per request (as rweb does on its pooled contexts) looks
+// routes up without allocating, and without LookupNoAlloc's stack buffer
+// and callbacks.
+func (router *RadixRouter[T]) LookupAppend(method string, path string, params []Parameter) (T, []Parameter) {
+	if method == consts.MethodGet { // see Lookup
+		return router.get.LookupAppend(path, params)
+	}
+
+	tree := router.selectTree(method)
+	if tree == nil { // a method with no tree has no routes
+		var zero T
+		return zero, params
+	}
+	return tree.LookupAppend(path, params)
+}
+
 // Map traverses all trees and calls the given function on every node.
 // This allows bulk transformation of all handlers in the router.
 //

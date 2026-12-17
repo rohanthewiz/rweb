@@ -190,6 +190,30 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - Unit tests in `core/rtr/RadRouter_test.go`: double-slash paths against `:param`, `*wildcard` fallback alongside `:param` and split static routes, no stale params on 404/405/wildcard fallback, **params captured before the wildcard kept** (`/users/:id/files/*path` case above), and a route byte ≥ 0xF5 handled at registration.
 
+> **Status (2026-12-17): done**, with a fourth bug found on the way. All the cases above reproduced first. So did one the audit missed: **a static child shadowed a `:param` beside it**. With `/static/*path` (what `StaticFiles("/static/", …)` registers) and `/:page`, `GET /stats` and `GET /s` were 404s: the walk went down `"static/"`, failed at the 5th byte, and never came back to `:page`. That is case (2) for a `:param` instead of a `*wildcard`, so it is fixed here too.
+> - **Precedence** is now a depth-first search: static, then `:param`, then `*wildcard`, position by position. That was already the order wherever the old walk did not fail partway down.
+> - **Two stages** (the "Matching" comment in `core/rtr/Tree.go`, with diagrams):
+>   - `walk` is the old loop, with no calls in it. When it passes no branch point (a static child beside a `:param`), the deepest saved wildcard is already the right fallback.
+>   - `search` runs only when a walk that passed a branch point finds nothing. It recurses at branch points.
+>   - Why two: with the recursive call inside the one loop, the compiler saved the loop's six carried values to the stack on every node of every lookup (static GitHub lookup 8.6 → 12 ns). Passing the walk's state as arguments cost ~5 ns more on two params.
+> - **(1)** A `:param` is not entered on a `/`, so it never takes an empty segment.
+> - **(2)** A new `treeNode.hasData` (set by `setData`) marks where a route ends. A junction from a split, or a `:param` with no route of its own, falls back like any other failure. A flag rather than a zero test: `T` is any type, and a route's data may be the zero value.
+> - **Stale params:** the walk appends to a slice. The count is noted when a wildcard is saved, and a fallback cuts back to it (so params captured before the wildcard are kept); a miss cuts back to the caller's length.
+>   - New `Tree.LookupAppend` / `RadixRouter.LookupAppend(method, path, params)`. rweb's dispatch (`Server.lookupRadix`) appends straight into the pooled `request.params` and decodes after (`decodeParams`; `addParameter` became `decodeParam`).
+>   - `LookupNoAlloc` keeps its signature: it fills a stack buffer of 8 params (no allocation; more spill to the heap), then calls back. It now reports only the matched route's params, and nothing on a miss.
+>   - The 405 probe (`allowedMethods`) passes the request's empty params slice as scratch, since nine zeroed 256-byte buffers put ~30 ns on every 404.
+> - **(3)** `checkRouteBytes` panics on a route byte **0x00 or 0xFF** rather than ≥ 0xF5. Those two are exactly what breaks the `uint8` index (0 is the "no children" start; 0xFF + 1 wraps the end). Without them, every bound and every child index fits. A request byte 0xFF is out of every node's range, so it is looked up safely.
+> - **Cost:** the machine was under heavy load (load average 30–78) throughout, so these are medians of interleaved runs, with minimums where noted.
+>   - New `BenchmarkDispatchRadix` (route_dispatch_bench_test.go): the dispatch handler alone on a reused context, 12 interleaved runs. 1 param 26.1 → 29.7 ns (minimums 25.5 → 28.9), 3 params 50.2 → 49.3, wildcard 22.8 → 26.6, 404 145 → 148. 0 allocations on both sides. About 0.04 % of a request. The keep-alive benchmarks were too noisy to resolve it.
+>   - Router level: `LookupNoAlloc` (the public callback form) is slower: GitHub static 8.7 → 14.8 ns, 2 params 28.9 → 39.2. That is the buffer, its zeroing and one more frame.
+>   - `LookupAppend` (new `BenchmarkGitHubAppend`): 12.0 / 18.3 / 33.4 ns.
+>   - A lookup that needs `search` (new `BenchmarkBranchFallback`): ~25–29 ns.
+> - **Tests:**
+>   - `core/rtr/lookup_match_test.go`: the plan's cases plus the shadowed `:param`, two-level branch points, a wildcard under the static child against a `:param` beside it, a trailing slash on a node made by a split, the route-byte panic, more than 8 params through `LookupNoAlloc`, and no allocation for either lookup.
+>   - The same file runs **3000 random route sets** against `refLookup`, a matcher written from the precedence rule alone (every case through `Lookup`, `LookupNoAlloc` and `LookupAppend`).
+>   - `route_match_test.go` (rweb level): a page route beside `StaticFiles`, the empty segment, a wildcard handler and the 404/405 hooks seeing no stale `id`, and decoded params on fallback. Three of these four fail on the old code.
+>   - 24 deliberate breaks, across `walk`, `search`, `hasData` and the byte check. Every one that changes a result was caught. One break needed a new test, the split-node trailing slash. Not caught by design: "always search", which changes only the cost.
+
 ---
 
 ### R-02 · Unbounded memory retention in pooled `Context` and `wsDeflate` · priority medium (`wsDeflate` half: low)

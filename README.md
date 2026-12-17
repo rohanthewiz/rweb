@@ -294,6 +294,16 @@ Earlier versions accepted it silently, and its handler then got `Param("userId")
 Different methods, and parameters after different static segments (`/admin/:userId`
 beside `/users/:id`), never share.
 
+When routes overlap, the one that stays static longest wins, position by position, then a
+`:param`, then a `*wildcard`. A path that starts down a static route but does not finish it
+falls back to the `:param` or `*wildcard` beside it (v0.5.1+): with `/static/*path` and
+`/:page`, `GET /stats` reaches `/:page` (it was a 404), and with `/*path` beside
+`/users/:id/profile`, `GET /users/42` reaches `/*path`. A `:param` never takes an empty
+segment, so `/users//admin` is not `/users/:id`. A handler reached by such a fallback, and the
+404 and 405 hooks, see only the params of the route that matched, never a value captured on
+the way. A route holding the byte 0x00 or 0xFF panics when registered (the router cannot index
+them, and neither occurs in text).
+
 ## Logging
 
 The server writes its own log lines (errors it cannot return to anyone,

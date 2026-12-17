@@ -1,7 +1,8 @@
 package rweb_test
 
 // Tests for N-049: path params are percent-decoded once, in
-// request.addParameter, and StaticFiles no longer decodes its *path again.
+// decodeParam (once a radix lookup has matched), and StaticFiles no longer
+// decodes its *path again.
 
 import (
 	"fmt"

@@ -731,7 +731,7 @@ func NewServer(options ...ServerOptions) *Server {
 				if s.options.Debug {
 					s.log.Debug("rweb: no exact route, trying the radix router", "path", ctx.request.path)
 				}
-				hdlr = radRtr.LookupNoAlloc(ctx.request.method, ctx.request.path, ctx.request.addParameter)
+				hdlr = s.lookupRadix(ctx, ctx.request.method)
 			}
 
 			// HEAD is served by the GET handler when no HEAD route matches
@@ -749,7 +749,7 @@ func NewServer(options ...ServerOptions) *Server {
 				// an Allow header listing what is accepted (RFC 9110 §15.5.6),
 				// not 404. The probe runs only on this miss path, so matched
 				// requests pay nothing for it.
-				if allow := s.allowedMethods(ctx.request.path); allow != "" {
+				if allow := s.allowedMethods(ctx.request.path, ctx.request.params[:0]); allow != "" {
 					if s.options.Debug {
 						s.log.Debug("rweb: path routed for other methods only, returning 405",
 							"path", ctx.request.path, "allow", allow)
@@ -911,12 +911,6 @@ var routableMethods = [...]string{
 	consts.MethodConnect, consts.MethodTrace,
 }
 
-// discardParam is the addParameter callback for allowedMethods' radix probes.
-// A probe only asks "is there a route?"; letting it record :params on the
-// request would leak them into whatever runs next. Package-level so the probe
-// allocates no closure.
-func discardParam(string, string) {}
-
 // allowedMethods returns the methods with a route for path, comma-separated
 // for an Allow header, or "" if the path is not routed under any method.
 //
@@ -935,12 +929,23 @@ func discardParam(string, string) {}
 // HEAD is listed wherever GET is, since dispatch serves HEAD with the GET
 // handler. routableMethods puts GET first, so getRouted is known by the time
 // HEAD is probed.
-func (s *Server) allowedMethods(path string) string {
+//
+// scratch is room for the radix probes' :params, which are thrown away: a
+// probe only asks "is there a route?", and recording them on the request
+// would leak them into whatever runs next. Dispatch passes the request's own
+// params slice cut to length 0 (it is empty on this path, the lookup having
+// missed), whose array the probes may write past its length but never
+// lengthen. Not LookupNoAlloc: its stack buffer is zeroed on every call, nine
+// times per probe here, which put ~30 ns on every 404.
+func (s *Server) allowedMethods(path string, scratch []rtr.Parameter) string {
 	var allow []string
 	getRouted := false
 	for _, m := range routableMethods {
-		routed := s.hashRouter.Lookup(m, path) != nil ||
-			s.radixRouter.LookupNoAlloc(m, path, discardParam) != nil
+		routed := s.hashRouter.Lookup(m, path) != nil
+		if !routed {
+			h, _ := s.radixRouter.LookupAppend(m, path, scratch)
+			routed = h != nil
+		}
 		if m == consts.MethodGet {
 			getRouted = routed
 		} else if m == consts.MethodHead {
@@ -956,16 +961,33 @@ func (s *Server) allowedMethods(path string) string {
 // lookupGetForHead finds the GET handler for a HEAD request that matched no
 // HEAD route, with the same hash-then-radix order as dispatch.
 //
-// The failed HEAD radix lookup may already have recorded :params: the tree
-// reports a param as soon as its segment is consumed, before it knows whether
-// the rest of the path matches. Those are dropped first, so the GET handler
-// sees only the params of its own route, not duplicates or a stranger's.
+// A failed radix lookup leaves no :params behind (the tree cuts them back
+// before it reports a miss), so the reset below has nothing to drop today.
+// It stays as the statement of what the GET handler must see: the params of
+// its own route only, never a HEAD route's that did not match.
 func (s *Server) lookupGetForHead(ctx *context) Handler {
 	ctx.request.params = ctx.request.params[:0]
 	if h := s.hashRouter.Lookup(consts.MethodGet, ctx.request.path); h != nil {
 		return h
 	}
-	return s.radixRouter.LookupNoAlloc(consts.MethodGet, ctx.request.path, ctx.request.addParameter)
+	return s.lookupRadix(ctx, consts.MethodGet)
+}
+
+// lookupRadix finds the radix route for method and the request's path, and
+// appends its :params to the request's own slice.
+//
+// LookupAppend rather than LookupNoAlloc with a callback: the request keeps
+// a params slice on the pooled context (capacity 8, cut to 0 by Clean), so
+// the tree can append straight into it, with no stack buffer to fill and no
+// call per param. The tree appends only the params of the route it returns
+// (a miss appends none), and the values arrive raw; decodeParams decodes the
+// new ones afterwards (decodeParam has the rule).
+func (s *Server) lookupRadix(ctx *context, method string) Handler {
+	from := len(ctx.request.params)
+	hdlr, params := s.radixRouter.LookupAppend(method, ctx.request.path, ctx.request.params)
+	ctx.request.params = params
+	ctx.request.decodeParams(from)
+	return hdlr
 }
 
 // NewServerWithOptions creates a new HTTP server with functional options.
@@ -1880,12 +1902,12 @@ func (s *Server) staticFiles(reqDir string, targetDir string, nbrOfTokensToStrip
 	// We use the wildcard parameter in the route here
 	var fileHandler Handler = func(ctx Context) error {
 		// Build the actual filepath now. The param is already percent-decoded
-		// (request.addParameter); it must not be decoded again here, or
+		// (decodeParam); it must not be decoded again here, or
 		// "%2520" would name the file "a b" rather than "a%20b", and
 		// "%252e%252e" would become "..".
 		decoded := ctx.Request().Param("path")
 
-		// addParameter keeps a value that does not decode raw. This handler
+		// decodeParam keeps a value that does not decode raw. This handler
 		// has always refused such a path (404), and a raw "%zz" must not be
 		// served as a file literally named that, so check the request path,
 		// which is undecoded. Only paths holding a "%" pay for the check.

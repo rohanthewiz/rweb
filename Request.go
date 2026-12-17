@@ -386,7 +386,20 @@ func (req *request) Scheme() string {
 	return req.scheme
 }
 
-// addParameter adds a new parameter to the request, percent-decoded.
+// decodeParams percent-decodes, in place, the values of the params from
+// index from on: the ones a radix lookup has just appended raw (see
+// Server.lookupRadix), by the rule on decodeParam. The '%' test is made
+// here, so a value with no escapes (nearly all of them) costs no call and
+// is not written back.
+func (req *request) decodeParams(from int) {
+	for i := from; i < len(req.params); i++ {
+		if v := req.params[i].Value; strings.IndexByte(v, '%') >= 0 {
+			req.params[i].Value = decodeParam(v)
+		}
+	}
+}
+
+// decodeParam percent-decodes one route parameter value.
 //
 // The router matches on the raw path (Request().Path() stays undecoded), so
 // a value arrives here as it was on the wire: "/greet/John%20Doe" gives
@@ -405,16 +418,13 @@ func (req *request) Scheme() string {
 // failing the request: it matched a route, and the handler can still see
 // exactly what was sent. The IndexByte check keeps the common case, a value
 // with no escapes, free of the decode call and its allocation.
-func (req *request) addParameter(key string, value string) {
+func decodeParam(value string) string {
 	if strings.IndexByte(value, '%') >= 0 {
 		if decoded, err := url.PathUnescape(value); err == nil {
-			value = decoded
+			return decoded
 		}
 	}
-	req.params = append(req.params, rtr.Parameter{
-		Key:   key,
-		Value: value,
-	})
+	return value
 }
 
 // Body and BodyReader are in request_body.go, with the lazy reading they
