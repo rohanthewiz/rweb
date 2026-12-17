@@ -476,6 +476,15 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 
 **Benchmark:** `BenchmarkKeepAliveChunked` / `BenchmarkKeepAliveChunkedTLS` (to confirm no regression).
 
+> **Status (2026-12-17): done** as specified: `var hexBuf [16]byte; strconv.AppendInt(hexBuf[:0], int64(n), 16)`, with a comment.
+>
+> - **Test:** `TestChunkedBodyAllocations` (stream_body_test.go) sends a 4-chunk body through `writeChunkedBody`. It decodes with `httputil.NewChunkedReader` and expects 0 allocations per run. Before the fix it measured 4, one per chunk.
+> - **Breaks:** both caught. Back to `FormatInt` → 4 allocations. Base-10 sizes → malformed chunked encoding in `TestStreamUnknownSizeIsChunked` and the like.
+> - **Benchmark:** medians of 8 interleaved rounds against `0eeb0a5`.
+>   - Chunked: −2.6 % ns / −0.8 % CPU, 6 → 5 allocs.
+>   - ChunkedTLS: −1.3 % / −0.8 %, 8 → 7.
+>   - No regression. The time change is noise, as the review expected, and the allocation is gone.
+
 ---
 
 ### P-05 · `SSEHub.Broadcast` fast path & struct marshaling · impact medium

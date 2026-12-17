@@ -3609,7 +3609,13 @@ func (s *Server) writeChunkedBody(ctx *context, respWriter io.Writer) {
 	writeChunk := func(n int) error {
 		start := chunkHeadRoom - len(consts.CRLF)
 		copy(buf[start:], consts.CRLF)
-		hexLen := strconv.FormatInt(int64(n), 16)
+		// The size goes right before the CRLF, so its length is needed
+		// first: formatted into a stack array, then copied into place.
+		// strconv.FormatInt made a string per chunk (its no-allocation
+		// path is base 10 only); this is how the code writes numbers
+		// elsewhere (Content-Length, N-070). P-04.
+		var hexBuf [16]byte
+		hexLen := strconv.AppendInt(hexBuf[:0], int64(n), 16)
 		start -= len(hexLen)
 		copy(buf[start:], hexLen)
 		end := chunkHeadRoom + n

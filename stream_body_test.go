@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -397,5 +398,33 @@ func TestSendFile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// writeChunkedBody makes no allocation of its own per chunk (P-04): the
+// buffer comes from chunkBufPool, and each chunk's size line is formatted
+// into it. strconv.FormatInt was one string per chunk: its no-allocation
+// path is for base 10 only. The bytes are the chunked framing a client
+// reads back as the body.
+func TestChunkedBodyAllocations(t *testing.T) {
+	s := NewServer()
+	ctx := s.newContext()
+	payload := strings.Repeat("0123456789abcdef", (3*chunkBufSize+100)/16) // 4 chunks, the last short
+	src := strings.NewReader(payload)
+	run := func(w io.Writer) {
+		src.Reset(payload)
+		ctx.response.bodyStream, ctx.response.bodyStreamSize = src, -1
+		s.writeChunkedBody(ctx, w)
+	}
+
+	var wire bytes.Buffer
+	run(&wire)
+	got, err := io.ReadAll(httputil.NewChunkedReader(&wire))
+	if err != nil || string(got) != payload {
+		t.Fatalf("chunked body decodes to %d bytes (%v), want %d", len(got), err, len(payload))
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() { run(io.Discard) }); allocs != 0 {
+		t.Errorf("%v allocations per 4-chunk body, want none", allocs)
 	}
 }
