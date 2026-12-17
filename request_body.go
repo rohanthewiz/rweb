@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"slices"
 	"time"
 
 	"github.com/rohanthewiz/rweb/consts"
@@ -130,16 +129,15 @@ const (
 	// closed after the response, as for a large remainder.
 	postHandlerDrainTimeout = time.Second
 
-	// bodyGrowStep is how much room Body() reserves at a time when no cap
-	// is in force (MaxRequestBodySize negative): the buffer then grows with
-	// the bytes that actually arrive, so a declared length alone, which the
-	// client chooses, cannot make the server allocate. With a cap, the
-	// declared length is within it and is reserved at once, saving the
-	// regrow copies.
-	bodyGrowStep = 1 << 20
+	// How much room Body() reserves is no longer a constant here: the buffer
+	// grows by declaredGrowStep (declared_length.go) with the bytes that
+	// arrive, cap or no cap. A declared length used to be reserved at once
+	// when a cap was in force, on the reasoning that the cap bounds it; but
+	// the cap is 100 MB by default, and a head naming it, followed by a
+	// stall or a hang-up, then cost 100 MB for a few dozen bytes (R-01).
 
-	// bodyMinRead is the least room given to one read of a chunked body
-	// whose next chunk size is not known yet.
+	// bodyMinRead is the least free room worth a read when Body() buffers:
+	// with less, and more declared to come, the buffer is grown first.
 	bodyMinRead = 512
 )
 
@@ -348,20 +346,8 @@ func (req *request) readBodyRaw(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if !lb.started {
-		if err := req.startBody(); err != nil {
-			return 0, req.failBody(err)
-		}
-	}
-	if lb.kind == bodyChunked && lb.remain == 0 {
-		last, err := req.nextChunk()
-		if err != nil {
-			return 0, req.failBody(err)
-		}
-		if last {
-			req.finishBody()
-			return 0, io.EOF
-		}
+	if err := req.prepareRun(); err != nil {
+		return 0, err
 	}
 	if int64(len(p)) > lb.remain {
 		p = p[:lb.remain]
@@ -376,6 +362,32 @@ func (req *request) readBodyRaw(p []byte) (int, error) {
 		req.finishBody()
 	}
 	return n, nil
+}
+
+// prepareRun gets the body ready for a read of its data: it starts the body
+// on its first read (100 Continue, the read deadline: startBody), and for a
+// chunked body between chunks it reads the next chunk-size line, so that
+// lazy.remain is the size of the run of data that comes next. At the last
+// chunk the body is finished and io.EOF returned. A failure is recorded
+// (sticky) and returned. A no-op otherwise.
+func (req *request) prepareRun() error {
+	lb := &req.lazy
+	if !lb.started {
+		if err := req.startBody(); err != nil {
+			return req.failBody(err)
+		}
+	}
+	if lb.kind == bodyChunked && lb.remain == 0 {
+		last, err := req.nextChunk()
+		if err != nil {
+			return req.failBody(err)
+		}
+		if last {
+			req.finishBody()
+			return io.EOF
+		}
+	}
+	return nil
 }
 
 // readBody is readBodyRaw for a read made on the handler's goroutine: once
@@ -423,19 +435,49 @@ func (req *request) bufferBodyUpTo(limit int64) (complete bool, err error) {
 			return false, nil
 		}
 
-		// Room for the next read: all that is known to be coming when a
-		// cap bounds it, a step at a time otherwise (see bodyGrowStep).
+		// A chunked body between chunks reads its next chunk-size line
+		// first, so the room below is sized for the chunk that does come,
+		// and a body that ends here is given no room it would not use (a
+		// full buffer used to be doubled just to read the last chunk).
+		if lb.kind == bodyChunked && lb.remain == 0 {
+			_ = req.prepareRun() // an error, or the end, is seen at the top of the loop
+			req.afterBodyRead()
+			continue
+		}
+
+		// What the next read may take: what is declared to be coming (the
+		// rest of a sized body, or of the current chunk), within limit.
 		want := lb.remain
-		if lb.max <= 0 && want > bodyGrowStep {
-			want = bodyGrowStep
-		}
-		if want < bodyMinRead {
-			want = bodyMinRead
-		}
 		if limit >= 0 && want > limit-have {
 			want = limit - have
 		}
-		req.body = slices.Grow(req.body, int(want))
+		// Grow only when the free room is too small for a worthwhile read,
+		// and then by what has arrived rather than by what is declared
+		// (declaredGrowStep, declared_length.go):
+		//
+		//	free ≥ want                read want into the room there is
+		//	bodyMinRead ≤ free < want  read free (fill the buffer), grow next time
+		//	free < both                grow by min(want, max(64 KB, have)), read
+		//
+		// The room a pooled buffer kept from an earlier request is used
+		// first, so a body that fits in it allocates nothing.
+		//
+		// For a chunked body want is only the current chunk, and the body
+		// may go on past it, so the growth is at least what is held: the
+		// buffer doubles. Grown chunk by chunk (8 KB chunks are common), it
+		// rose only by append's own 1.25 factor, and a trickled 2 MB body
+		// cost 11 MB of allocations.
+		if free := int64(cap(req.body)) - have; free < want && free < bodyMinRead {
+			need := want
+			if lb.kind == bodyChunked {
+				need = max(want, have)
+				if limit >= 0 {
+					need = min(need, limit-have)
+				}
+			}
+			req.body = growExact(req.body, int(declaredGrowStep(have, need)))
+		}
+		want = min(want, int64(cap(req.body))-have)
 		n, _ := req.readBody(req.body[have : have+want]) // an error is sticky: seen at the top of the loop
 		req.body = req.body[:have+int64(n)]
 	}

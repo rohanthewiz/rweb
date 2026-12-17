@@ -790,6 +790,10 @@ api := s.Group("/api", rweb.MaxBody(1<<20))         // per-group cap, 413 over i
 - `BodyReader()` yields what `Body()` has buffered, then the rest from the connection. With no
   earlier `Body()` it is one-shot: a later `Body()` returns only what was left. Handler
   goroutine only, and not after the handler returns (`rweb.ErrBodyReadAfterHandler`).
+- `Body()` grows with the bytes that arrive, not with the declared `Content-Length` or chunk
+  size (v0.5.1+): a head naming 100 MB followed by a stall costs 64 KB. Bodies over 64 KB
+  are regrown as they double (about 2× their size allocated); stream big uploads with
+  `BodyReader()`.
 - A body that cannot be read (malformed chunks, over the cap, past `ReadTimeout`, client gone)
   is answered by the server (`400`/`408`/`413`) and the connection closed, replacing whatever
   the handler wrote. No panic: `BodyReader()`'s `Read` and the multipart accessors return the
@@ -1319,7 +1323,10 @@ ws.SetPingHandler(func(data []byte) error {
 <-ws.Done()
 
 // Configuration
-ws.SetMaxMessageSize(10 * 1024 * 1024)    // Default: 10MB
+ws.SetMaxMessageSize(10 * 1024 * 1024)    // Default: 10MB. A frame's declared length is not
+                                          // reserved up front (v0.5.1+): payloads over 64 KB
+                                          // grow as they arrive; a fragmented message over
+                                          // the limit fails (1009) before it is appended
 ws.SetReadDeadline(time.Now().Add(60 * time.Second)) // earlier of this and the ping window wins
 ws.SetWriteDeadline(time.Now().Add(10 * time.Second)) // overrides WSOptions.WriteTimeout; zero clears
 

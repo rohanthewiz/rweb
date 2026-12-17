@@ -10,6 +10,10 @@ package rweb
 //	plain TCP     KeepAliveHello     KeepAliveJSON      KeepAliveBrowser     KeepAliveBodyCap         KeepAliveChunked
 //	TLS           KeepAliveHelloTLS  KeepAliveJSONTLS   KeepAliveBrowserTLS  KeepAliveBodyCapTLS      KeepAliveChunkedTLS
 //
+// KeepAliveUpload (plain TCP; 4 KB, 64 KB, 1 MB sized and 1 MB chunked)
+// POSTs a body the handler reads whole with Body(), for the cost of
+// buffering request bodies.
+//
 // The browser-like request carries the eight or so headers a real browser
 // sends (User-Agent, Accept*, Cookie, Referer...), about 700 bytes of head,
 // so it is the one that shows the cost of reading a request head.
@@ -113,6 +117,56 @@ func BenchmarkKeepAliveChunked(b *testing.B) {
 
 func BenchmarkKeepAliveChunkedTLS(b *testing.B) {
 	benchKeepAlive(b, true, benchChunkedRoutes, "GET /chunked HTTP/1.1\r\nHost: bench\r\n\r\n")
+}
+
+// The Upload variants POST a body that the handler reads whole with Body()
+// (a form post, a JSON request, a file sent as the body), plain TCP only:
+// the cost of buffering a request body, sized and chunked. Body() grows its
+// buffer with the bytes that arrive rather than reserving a declared
+// Content-Length (R-01, declared_length.go), so a body over 64 KB is
+// regrown as it doubles; these put a number on that.
+func BenchmarkKeepAliveUpload(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		chunked bool
+	}{
+		{"4KB", 4 << 10, false},
+		{"64KB", 64 << 10, false},
+		{"1MB", 1 << 20, false},
+		{"1MB-chunked", 1 << 20, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := bytes.Repeat([]byte("0123456789abcdef"), tc.size/16)
+			var req []byte
+			if tc.chunked {
+				req = []byte("POST /upload HTTP/1.1\r\nHost: bench\r\nTransfer-Encoding: chunked\r\n\r\n")
+				for rest := body; len(rest) > 0; {
+					k := min(len(rest), 16<<10) // 16 KB chunks, as curl and Go clients send
+					req = strconv.AppendInt(req, int64(k), 16)
+					req = append(req, "\r\n"...)
+					req = append(req, rest[:k]...)
+					req = append(req, "\r\n"...)
+					rest = rest[k:]
+				}
+				req = append(req, "0\r\n\r\n"...)
+			} else {
+				req = []byte("POST /upload HTTP/1.1\r\nHost: bench\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n")
+				req = append(req, body...)
+			}
+			benchKeepAlive(b, false, benchUploadRoutes, string(req))
+		})
+	}
+}
+
+func benchUploadRoutes(s *Server) {
+	s.Post("/upload", func(ctx Context) error {
+		body := ctx.Request().Body()
+		if ctx.Request().BodyErr() != nil || len(body) == 0 {
+			return ctx.SetStatus(400).WriteString("bad request")
+		}
+		return ctx.WriteString("ok")
+	})
 }
 
 func benchChunkedRoutes(s *Server) {

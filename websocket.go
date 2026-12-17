@@ -790,15 +790,18 @@ func (ws *WSConn) ReadMessage() (*WSMessage, error) {
 				ws.failConnection(wsCloseProtocolError)
 				return nil, fmt.Errorf("%w: unexpected continuation frame (no fragmented message in progress)", ErrWebSocketBadFragment)
 			}
-			ws.fragmentedMessage = append(ws.fragmentedMessage, data...)
 			// The per-frame size check sees one fragment at a time; the
-			// message as a whole is held to the same limit.
-			if int64(len(ws.fragmentedMessage)) > ws.maxMessageSize.Load() {
+			// message as a whole is held to the same limit. Checked before
+			// the append, not after: appending first grew the buffer (to
+			// about twice the limit, at worst) only to find the message too
+			// large (R-01).
+			if int64(len(ws.fragmentedMessage))+int64(len(data)) > ws.maxMessageSize.Load() {
 				ws.fragmenting = false
 				ws.fragmentedMessage = nil
 				ws.failConnection(wsCloseMessageTooBig)
 				return nil, ErrWebSocketPayloadTooLarge
 			}
+			ws.fragmentedMessage = append(ws.fragmentedMessage, data...)
 			if fin {
 				// Final fragment — assemble and return the complete message
 				data := ws.fragmentedMessage
@@ -1274,8 +1277,20 @@ func (ws *WSConn) readFrame() (opcode int, fin bool, rsv1 bool, payload []byte, 
 
 	// Read payload. Its own allocation: the slice is handed to the app as
 	// WSMessage.Data and may be kept, so it cannot be a reused buffer.
-	payload = make([]byte, payloadLen)
-	if _, err := io.ReadFull(ws.br, payload); err != nil {
+	//
+	// The length is the peer's word, up to the message limit (10 MB by
+	// default), and comes before any of the payload. Up to
+	// declaredReserveMax (64 KB) it is allocated at once, as it always was:
+	// one exact allocation for nearly every message. Above it the buffer
+	// grows as the bytes arrive (readFullGrow, declared_length.go), so a
+	// header naming 10 MB followed by a stall costs 64 KB, not 10 MB (R-01).
+	if payloadLen <= declaredReserveMax {
+		payload = make([]byte, payloadLen)
+		_, err = io.ReadFull(ws.br, payload)
+	} else {
+		payload, err = readFullGrow(ws.br, nil, payloadLen)
+	}
+	if err != nil {
 		return 0, false, false, nil, err
 	}
 

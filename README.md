@@ -360,6 +360,10 @@ api := s.Group("/api", rweb.MaxBody(1<<20))
 - `BodyReader()` yields what `Body()` already buffered, then the rest from the connection.
   Without an earlier `Body()` call it is a one-shot stream: a later `Body()` returns only what
   was left unread. Use it on the handler's goroutine, before the handler returns.
+- `Body()` grows its buffer with the bytes that arrive (v0.5.1+), not with the
+  `Content-Length` or chunk size the client declares: a request that names 100 MB and sends
+  nothing costs 64 KB, not 100 MB. A body over 64 KB is regrown as it doubles, so buffering it
+  allocates about twice its size; read a large upload with `BodyReader()` instead.
 - **A body that cannot be read** (malformed chunking, over the cap, slower than `ReadTimeout`,
   client gone) is answered by the server (`400`, `408`, `413`) and the connection closed,
   whatever the handler wrote. The handler is told through its accessor: `BodyReader()`'s `Read`

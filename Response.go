@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -124,13 +123,13 @@ func (res *response) materializeBody() {
 		_, err = buf.ReadFrom(r)
 		res.body = buf.Bytes()
 	} else {
-		// Known length: one allocation, and ReadFull into an exact-size
-		// window never reads past size even if the source has more.
-		n := len(res.body)
-		res.body = slices.Grow(res.body, int(size))[:n+int(size)]
-		var read int
-		read, err = io.ReadFull(r, res.body[n:])
-		res.body = res.body[:n+read]
+		// Known length: never read past size, even if the source has more.
+		// The size is not reserved at once: it is the app's word, or through
+		// Proxy an upstream's Content-Length, and a stream that falls short
+		// of it would leave the rest allocated for nothing. The buffer grows
+		// with the bytes read (readFullGrow, declared_length.go), so a body
+		// up to 64 KB is still one allocation (R-01).
+		res.body, err = readFullGrow(r, res.body, size)
 	}
 	if err != nil {
 		// The body is now short of what the stream promised and nothing
