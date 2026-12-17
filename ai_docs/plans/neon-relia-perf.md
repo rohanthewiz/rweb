@@ -376,6 +376,33 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
    - In `sendSSE`, clear `err = nil` after logging a failed `SendConnectedEvent` (or use explicit `return nil` on channel close / `SSEClose`). *Review:* the only effect today is a misleading "SSE stream ended on a write error" Debug line.
 6. **`middleware/stylus`**: parse `If-None-Match` per RFC 9110 §13.1.2 (weak tags, comma lists, `*`) instead of exact `==`. Browsers send back the one tag they were given, so this is a nit.
 
+> **Status (2026-12-17): done**, all six items. Each was reproduced first, and every test below failed on `31466b9`.
+>
+> 1. **Cookie copy.** `SetCookieWithOptions` copies `*cookie` (`c := *cookie`) before the defaults.
+>    - Test: `TestSetCookieWithOptionsLeavesTheCookieAlone` (Cookie_test.go). A template is shared by 4 goroutines × 50 requests under TLS with `CookieConfig.Path`. Every Set-Cookie must carry the defaults, and the template must keep its zero values. Before, it came back with Path `/app`, Secure and Lax.
+> 2. **Write deadlines in order.** `SetWriteDeadline` holds `deadlineMu` until the conn has the deadline, and `applyWriteDeadline` now sets the conn under it too.
+>    - Test: `TestSetWriteDeadlineKeepsOrder` (websocket_close_bound_test.go). Two goroutines set deadlines at once, 500 rounds, through a conn that yields before recording. Before, round 0 already left the conn with the other goroutine's deadline.
+> 3. **Bounded close frames.** New `writeCloseFrame` caps the close frame's write at `closeHandshakeTimeout`. `flushFrames` and `applyWriteDeadline` take a `within` argument; a sooner explicit deadline still wins.
+>    - It is used by `Close`, `goingAway` **and `handleClose`'s echo**. The echo was not in the plan, but it has the same problem: the reading goroutine stays blocked on a peer that sent a close and stopped reading.
+>    - Test: `TestCloseFrameWriteIsBounded`. All three calls, with the write timeout off and at 1 min, to a `net.Pipe` peer that never reads. Before, all six were still writing after 5 s; now each returns after about 2 s.
+> 4. **Redirector stops at once.** `runUntilSignal` starts `redirector.Shutdown(ctx)` on a goroutine before `s.Shutdown(ctx)` and waits for both.
+>    - Test: `TestRunWithHttpsRedirectStopsRedirectingWhileDraining` (unix-tagged signal file). With a TLS request in flight and SIGTERM sent, the redirect port must refuse connections within 1.5 s. Before, it accepted for the whole drain.
+>    - Only the signal path shows it. A direct `Shutdown` already makes `serve` return at once, so the redirector's shutdown already started right away.
+> 5. **Response tidy-ups.**
+>    - (a) `writeResponse` returns once the head fails, after `closeBodyStream` and `sseCleanup`. The comment keeps the original reasoning and says what changed.
+>    - (b) `sendSSE` clears `err` after a failed connect event, and its channel-close and `SSEClose` paths `return rw.Flush()` instead of a bare `return`. That is the plan's two options together, and the last flush's error is now the stream's result.
+>    - Tests: `TestWriteResponseStopsWhenTheHeadFails` (response_tidy_test.go) and `TestSSEConnectEventErrorDoesNotEndTheStream`. Before, with no conn, the old path waited on the event channel for good; it also returned the connect error for both kinds of end.
+> 6. **Stylus `If-None-Match`.** New `noneMatchHas` in stylus is rweb's `etagListMatches` rule for If-None-Match: `*`, a list scanned tag by tag, weak comparison. It is kept local rather than exported from rweb for one caller.
+>    - Test: `TestConditionalRequestETagLists`. The `W/`, list and `*` forms are 304; an unquoted or different tag is 200.
+>
+> **Breaks:** 17 deliberate breaks. 16 were caught. The 17th, the `err = nil` in `sendSSE` on its own, is a second guard behind the explicit returns; removing both is caught.
+>
+> Two tests were fixed while running the breaks:
+> - An unreleased pipe made the stream check block, not fail. It now waits 2 s.
+> - The first "redirector after drain" break only moved the `Wait`.
+>
+> One test binary was left orphaned by the break script's timeout; I stopped it by its PID.
+
 ---
 
 ## Phase 4 — Performance, Clear Wins

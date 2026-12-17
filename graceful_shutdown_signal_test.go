@@ -241,3 +241,67 @@ func TestRunWithHttpsRedirectStopsOnSignal(t *testing.T) {
 		}
 	}
 }
+
+// SIGTERM stops the redirector at once, while the HTTPS side drains a
+// request in flight: a redirect sent then would point clients at a server
+// on its way out. Run used to shut the redirector down only after the HTTPS
+// side's Shutdown returned, so it went on accepting for the whole drain
+// (R-08).
+func TestRunWithHttpsRedirectStopsRedirectingWhileDraining(t *testing.T) {
+	ready := make(chan struct{}, 1)
+	redirectAddr := freeAddr(t)
+	s := NewServer(ServerOptions{
+		Address:         redirectAddr,
+		ReadyChan:       ready,
+		ShutdownTimeout: 10 * time.Second, // well past the polling below
+		TLS: TLSCfg{UseTLS: true, TLSAddr: "127.0.0.1:0",
+			Config: &tls.Config{Certificates: []tls.Certificate{testCert(t)}}},
+	})
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.Get("/slow", func(ctx Context) error {
+		close(entered)
+		<-release
+		return ctx.WriteString("done")
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- s.RunWithHttpsRedirect() }()
+	recv(t, ready, "ReadyChan")
+	for range 50 { // the redirector may start a moment after ReadyChan
+		if c, err := net.DialTimeout("tcp", redirectAddr, time.Second); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c, err := tls.Dial("tcp", s.GetListenAddr(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	br := bufio.NewReader(c)
+	writeAll(t, c, getReq("/slow"))
+	recv(t, entered, "handler to start")
+
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
+	stopped := false
+	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		rc, err := net.DialTimeout("tcp", redirectAddr, 200*time.Millisecond)
+		if err != nil {
+			stopped = true
+			break
+		}
+		_ = rc.Close()
+	}
+	close(release)
+	if !stopped {
+		t.Error("the redirector still accepted 1.5 s after SIGTERM, while the HTTPS side drained")
+	}
+	if status, body := readBody(t, br); status != 200 || body != "done" {
+		t.Fatalf("the request in flight got %d %q", status, body)
+	}
+	if err := recv(t, done, "RunWithHttpsRedirect to return"); err != nil {
+		t.Fatalf("RunWithHttpsRedirect: %v", err)
+	}
+}

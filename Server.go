@@ -2237,6 +2237,21 @@ func (s *Server) runUntilSignal(l net.Listener, redirector *http.Server, rl net.
 	ctx, cancel := s.shutdownContext()
 	defer cancel()
 
+	// The redirector is shut down beside the server, not after it, on the
+	// same ctx (so the same ShutdownTimeout budget): its listener closes at
+	// once instead of answering redirects, to a server on its way out, for
+	// as long as the drain below takes (R-08).
+	var redirectorDone sync.WaitGroup
+	if redirector != nil {
+		redirectorDone.Add(1)
+		go func() {
+			defer redirectorDone.Done()
+			if err := redirector.Shutdown(ctx); err != nil {
+				_ = redirector.Close() // past the timeout: drop what is left
+			}
+		}()
+	}
+
 	// A Shutdown called directly made serve return ErrServerClosed; that
 	// Shutdown is in charge of draining, and Run just returns. Otherwise (a
 	// signal, or a listener failing) Run shuts the server down itself.
@@ -2244,11 +2259,7 @@ func (s *Server) runUntilSignal(l net.Listener, redirector *http.Server, rl net.
 	if !errors.Is(serveErr, ErrServerClosed) {
 		shutErr = s.Shutdown(ctx)
 	}
-	if redirector != nil {
-		if err := redirector.Shutdown(ctx); err != nil {
-			_ = redirector.Close() // past the timeout: drop what is left
-		}
-	}
+	redirectorDone.Wait()
 
 	switch {
 	case serveErr != nil && !errors.Is(serveErr, ErrServerClosed) && !errors.Is(serveErr, http.ErrServerClosed):
@@ -3312,10 +3323,24 @@ func (s *Server) writeResponse(ctx *context, respWriter io.Writer) {
 		}
 		// A failed write (the client went away, or stalled past the write
 		// timeout) leaves part of a response on the wire, so this connection
-		// can carry nothing more. Closing it makes every later write fail
-		// fast, releasing streams below, and ends the request loop; left
+		// can carry nothing more. Closing it ends the request loop; left
 		// open, a stalled client would hold it until IdleTimeout.
 		closeConn(ctx)
+
+		// Nothing after the head can be sent either, so the response ends
+		// here, releasing what was waiting to be sent: a pending body stream
+		// (its producer learns to stop), and an event stream's cleanup (an
+		// SSEHub registration is undone). This used to carry on into the
+		// body writers and sendSSE and rely on the closed conn to make them
+		// fail fast, which they did, but sendSSE first started its watch
+		// goroutine and, with no conn (a synthetic request), waited on its
+		// channel for good (R-08).
+		ctx.response.closeBodyStream()
+		if ctx.sseCleanup != nil {
+			ctx.sseCleanup()
+			ctx.sseCleanup = nil
+		}
+		return
 	}
 
 	// HEAD to an event stream (reachable since HEAD falls back to GET, or via
@@ -3681,8 +3706,13 @@ func (s *Server) sendSSE(ctx *context, respWriter io.Writer) (err error) {
 		_, err = fmt.Fprint(respWriter, "event: message\ndata: Connected\n\n")
 		if err != nil && s.options.Debug {
 			s.log.Debug("rweb: SSE writing connect message", "path", ctx.request.path, "error", err)
-			// carry on anyway
 		}
+		// Carry on anyway, and not with this error: it is logged here, and
+		// the stream ends on its own terms below (a later write fails, or
+		// the client is gone). Kept in err, it was what a stream ended by
+		// its channel or SSEClose returned, and the caller logged that as
+		// "SSE stream ended on a write error" (R-08).
+		err = nil
 	}
 
 	rw := bufio.NewWriter(respWriter)
@@ -3736,8 +3766,9 @@ func (s *Server) sendSSE(ctx *context, respWriter io.Writer) (err error) {
 					s.log.Info("rweb: SSE stream ended, channel closed", "path", ctx.request.path,
 						"channel", fmt.Sprintf("%v", ctx.sseEventsChan))
 				}
-				_ = rw.Flush()
-				return
+				// The stream's own end. Its result is the last flush's: an
+				// error then is a real failure to deliver the last events.
+				return rw.Flush()
 			}
 
 			// fmt.Printf("RWEB Received from SSE source: %v\n", event)
@@ -3760,8 +3791,7 @@ func (s *Server) sendSSE(ctx *context, respWriter io.Writer) (err error) {
 					s.log.Info("rweb: SSE stream ended by close event", "path", ctx.request.path,
 						"event", ctx.sseEventName, "channel", fmt.Sprintf("%v", ctx.sseEventsChan))
 				}
-				rw.Flush()
-				return
+				return rw.Flush() // as for a closed channel
 			}
 
 			// Format and send the event. Every event but the keepalive goes

@@ -26,6 +26,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"strings"
 
 	"github.com/rohanthewiz/go-styl/stylserve"
 	"github.com/rohanthewiz/rweb"
@@ -54,10 +55,53 @@ func Handler(opts stylserve.Options) func(rweb.Context) error {
 		if !asset.ModTime.IsZero() {
 			res.SetHeader("Last-Modified", asset.ModTime.UTC().Format(http.TimeFormat))
 		}
-		if ctx.Request().Header("If-None-Match") == asset.ETag {
+		if noneMatchHas(ctx.Request().Header("If-None-Match"), asset.ETag) {
 			ctx.SetStatus(http.StatusNotModified)
 			return nil
 		}
 		return ctx.Bytes(asset.Body)
+	}
+}
+
+// noneMatchHas reports whether an If-None-Match value names etag, by RFC
+// 9110 §13.1.2: the value is "*" (any current representation, and the asset
+// exists) or a comma-separated list of entity tags, `"opaque"` or
+// `W/"opaque"`, compared weakly (W/"x" matches "x"):
+//
+//	If-None-Match: "a1"                 matches "a1"
+//	If-None-Match: W/"a1"               matches "a1" (weak comparison)
+//	If-None-Match: "zz", "a1"           matches "a1" (any tag in the list)
+//	If-None-Match: *                    matches anything
+//	If-None-Match: a1                   matches nothing (not a tag)
+//
+// The handler used to compare the whole header with the tag, so a list, a
+// weak copy or "*" got the CSS again (R-08); browsers send back the one tag
+// they were given, so that was rare. This is rweb's etagListMatches
+// (file_serve.go) for If-None-Match, kept here rather than exported from
+// rweb for one caller. The opaque part may hold commas, so the list is
+// scanned tag by tag, not split; a malformed list stops the scan and counts
+// as no match, which sends the CSS: the safe outcome.
+func noneMatchHas(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "*" {
+		return true
+	}
+	for {
+		header = strings.TrimLeft(header, " \t,")
+		if header == "" {
+			return false
+		}
+		header = strings.TrimPrefix(header, "W/") // weak comparison
+		if header == "" || header[0] != '"' {
+			return false
+		}
+		end := strings.IndexByte(header[1:], '"')
+		if end < 0 {
+			return false
+		}
+		if header[:end+2] == etag { // the tag with its quotes, as etag is
+			return true
+		}
+		header = header[end+2:]
 	}
 }

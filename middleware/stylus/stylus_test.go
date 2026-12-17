@@ -58,6 +58,36 @@ func TestConditionalRequest304(t *testing.T) {
 	}
 }
 
+// If-None-Match is a list of entity tags compared weakly, or "*" (RFC 9110
+// §13.1.2): a W/ copy of the tag, the tag anywhere in a list, and "*" all
+// mean the client has this asset. The handler used to compare the header
+// with the tag as a whole string, so all three got the CSS again (R-08).
+func TestConditionalRequestETagLists(t *testing.T) {
+	s := newServer(stylserve.Options{})
+	etag := s.Request(http.MethodGet, "/css/app.css", nil, nil).Header("ETag")
+	if !strings.HasPrefix(etag, `"`) {
+		t.Fatalf("ETag %q is not a strong tag", etag)
+	}
+	for _, c := range []struct {
+		inm  string
+		want int
+	}{
+		{etag, http.StatusNotModified},
+		{"W/" + etag, http.StatusNotModified},
+		{`"other", ` + etag, http.StatusNotModified},
+		{`W/"other",W/` + etag, http.StatusNotModified},
+		{"*", http.StatusNotModified},
+		{`"other"`, http.StatusOK},
+		{strings.Trim(etag, `"`), http.StatusOK},              // not a tag: no quotes
+		{strings.TrimSuffix(etag, `"`) + `x"`, http.StatusOK}, // another tag, one byte longer
+	} {
+		res := s.Request(http.MethodGet, "/css/app.css", []rweb.Header{{Key: "If-None-Match", Value: c.inm}}, nil)
+		if res.Status() != c.want {
+			t.Errorf("If-None-Match %q: status %d, want %d", c.inm, res.Status(), c.want)
+		}
+	}
+}
+
 func TestNotFound(t *testing.T) {
 	s := newServer(stylserve.Options{})
 	for _, p := range []string{"/css/missing.css", "/css/app.styl"} {

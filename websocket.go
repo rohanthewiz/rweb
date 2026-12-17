@@ -1193,7 +1193,7 @@ func (ws *WSConn) WriteMessages(messageType MessageType, data ...[]byte) error {
 			return err
 		}
 	}
-	return ws.flushFrames()
+	return ws.flushFrames(0)
 }
 
 // readFrame reads a single WebSocket frame, returning the opcode, FIN bit, RSV1
@@ -1363,13 +1363,32 @@ func (ws *WSConn) writeFrame(opcode int, data []byte) error {
 	if ws.wbuf, err = ws.appendFrame(ws.wbuf[:0], opcode, data); err != nil {
 		return err
 	}
-	return ws.flushFrames()
+	return ws.flushFrames(0)
+}
+
+// writeCloseFrame writes a close frame for Close, goingAway and
+// handleClose's echo, with its write given at most closeHandshakeTimeout
+// whatever the connection's write settings, as failConnection's is. The
+// close is the end of the connection either way: a peer that has stopped
+// reading must not hold the closing goroutine (the app's, Shutdown's, or
+// the reader in handleClose) for the per-write timeout, or for good when
+// that timeout is off (WSOptions.WriteTimeout < 0, a bare NewWSConn).
+// These writes used to go through writeFrame and the connection's own
+// deadline (R-08). An explicit SetWriteDeadline that is sooner still wins.
+// Callers hold writeMutex.
+func (ws *WSConn) writeCloseFrame(data []byte) error {
+	var err error
+	if ws.wbuf, err = ws.appendFrame(ws.wbuf[:0], wsClose, data); err != nil {
+		return err
+	}
+	return ws.flushFrames(closeHandshakeTimeout)
 }
 
 // flushFrames sends what appendFrame assembled in wbuf, under the write
-// deadline, and lets go of an oversized buffer, the compressor's included.
-// Callers hold writeMutex.
-func (ws *WSConn) flushFrames() error {
+// deadline (capped at within when > 0; see applyWriteDeadline), and lets go
+// of an oversized buffer, the compressor's included. Callers hold
+// writeMutex.
+func (ws *WSConn) flushFrames(within time.Duration) error {
 	defer func() {
 		if cap(ws.wbuf) > maxRetainedWriteBuf {
 			ws.wbuf = nil
@@ -1384,7 +1403,7 @@ func (ws *WSConn) flushFrames() error {
 		return ws.writeErr
 	}
 
-	ws.applyWriteDeadline()
+	ws.applyWriteDeadline(within)
 	n, err := ws.conn.Write(ws.wbuf)
 	if err != nil && n > 0 {
 		// Part of a frame went out. A write that failed before sending
@@ -1405,20 +1424,36 @@ func (ws *WSConn) flushFrames() error {
 //	else                                      -> none (cleared if a previous
 //	                                             flush set one)
 //
+// within > 0 caps the result at now + within, whichever of the three it
+// is (a close frame: writeCloseFrame). 0 means no cap.
+//
 // The explicit deadline used to be applied only while still in the future,
 // so an expired one silently stopped applying and writes ran unbounded.
-// Callers hold writeMutex.
-func (ws *WSConn) applyWriteDeadline() {
+// The deadline is put on the conn under deadlineMu, so an app's
+// SetWriteDeadline cannot land between the read of writeDeadline and the
+// conn call and be overwritten by the older value (R-08). Callers hold
+// writeMutex.
+func (ws *WSConn) applyWriteDeadline(within time.Duration) {
 	ws.deadlineMu.Lock()
-	explicit := ws.writeDeadline
-	ws.deadlineMu.Unlock()
+	defer ws.deadlineMu.Unlock()
+
+	now := time.Now()
+	var d time.Time
+	switch {
+	case !ws.writeDeadline.IsZero():
+		d = ws.writeDeadline
+	case ws.writeTimeout > 0:
+		d = now.Add(ws.writeTimeout)
+	}
+	if within > 0 {
+		if limit := now.Add(within); d.IsZero() || d.After(limit) {
+			d = limit
+		}
+	}
 
 	switch {
-	case !explicit.IsZero():
-		_ = ws.conn.SetWriteDeadline(explicit)
-		ws.writeDeadlineSet = true
-	case ws.writeTimeout > 0:
-		_ = ws.conn.SetWriteDeadline(time.Now().Add(ws.writeTimeout))
+	case !d.IsZero():
+		_ = ws.conn.SetWriteDeadline(d)
 		ws.writeDeadlineSet = true
 	case ws.writeDeadlineSet:
 		_ = ws.conn.SetWriteDeadline(time.Time{})
@@ -1550,7 +1585,7 @@ func (ws *WSConn) Close(code int, reason string) error {
 	// data frame after the close frame (RFC 6455 §5.5.1). It is set whether
 	// or not the write succeeded: either way this side is done writing.
 	ws.writeMutex.Lock()
-	err := ws.writeFrame(wsClose, data)
+	err := ws.writeCloseFrame(data)
 	ws.closed.Store(true)
 	ws.writeMutex.Unlock()
 	ws.signalDone()
@@ -1654,7 +1689,7 @@ func (ws *WSConn) goingAway() {
 	var data [2]byte
 	binary.BigEndian.PutUint16(data[:], wsCloseGoingAway)
 	ws.writeMutex.Lock()
-	err := ws.writeFrame(wsClose, data[:])
+	err := ws.writeCloseFrame(data[:])
 	ws.closed.Store(true)
 	ws.writeMutex.Unlock()
 	ws.signalDone()
@@ -1724,7 +1759,7 @@ func (ws *WSConn) handleClose(code int, text string) {
 	// close frame, so nothing is written after it.
 	data := closeFramePayload(code, "")
 	ws.writeMutex.Lock()
-	ws.writeFrame(wsClose, data)
+	_ = ws.writeCloseFrame(data)
 	ws.closed.Store(true)
 	ws.writeMutex.Unlock()
 	ws.signalDone()
@@ -1865,10 +1900,18 @@ func (ws *WSConn) SetReadDeadline(t time.Time) error {
 // It is applied to the conn here as well as on each flush: here so that it
 // reaches a write blocked right now (which holds writeMutex, so this must
 // not take it), on each flush so the per-write timeout never replaces it.
+//
+// deadlineMu is held until the deadline is on the conn, as in
+// SetReadDeadline and applyWriteDeadline: two calls (or a call and a flush)
+// then reach the conn in the order they took the lock, and the conn's
+// deadline is always the one recorded here. Released between the two, a
+// later deadline could be overtaken by an earlier one on its way to the
+// conn (R-08). net.Conn's SetWriteDeadline does not block, so holding the
+// lock across it costs nothing.
 func (ws *WSConn) SetWriteDeadline(t time.Time) error {
 	ws.deadlineMu.Lock()
+	defer ws.deadlineMu.Unlock()
 	ws.writeDeadline = t
-	ws.deadlineMu.Unlock()
 	if t.IsZero() && ws.writeTimeout > 0 {
 		// Clearing the explicit deadline hands a blocked write back to the
 		// per-write timeout rather than leaving it unbounded.

@@ -734,6 +734,15 @@ func (ctx *context) SetCookieWithOptions(cookie *Cookie) error {
 		return errors.New("cookie name cannot be empty")
 	}
 
+	// The defaults below go into a copy: the caller's *Cookie is only read.
+	// An app may keep one as a template shared by its handlers, and writing
+	// into it from concurrent requests was a data race, as well as a
+	// surprise (the struct came back with the server's Path, Secure and
+	// SameSite filled in). The copy is shallow; nothing below changes what
+	// its fields point to.
+	c := *cookie
+	cookie = &c
+
 	// apply server defaults
 	useTLS := ctx.server != nil && ctx.server.options.TLS.UseTLS
 

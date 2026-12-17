@@ -508,7 +508,8 @@ and exits 1 on every clean stop. It waits up to `ShutdownTimeout` (`WithShutdown
 default 10 s, negative = close everything at once) for requests in progress, and stops
 listening for those signals before it returns, so a later SIGTERM ends the process as
 usual. `RunWithHttpsRedirect()`
-does the same for the HTTPS server and its plain-HTTP redirector together; an error on
+does the same for the HTTPS server and its plain-HTTP redirector together (the redirector
+stops accepting at once, not after the HTTPS side has drained, v0.5.1+); an error on
 either side stops both.
 
 To control the lifecycle yourself, serve a listener and call `Shutdown`:
@@ -762,6 +763,8 @@ s.Post("/remember-me", func(ctx rweb.Context) error {
     }
     return ctx.SetCookieWithOptions(cookie)
 })
+// SetCookieWithOptions only reads the *Cookie (v0.5.1+): the server's defaults go into a
+// copy, so one struct may serve as a template shared by handlers.
 
 // Configure server-wide cookie defaults
 s := rweb.NewServer(rweb.ServerOptions{
@@ -816,6 +819,9 @@ s.Get("/css/*path", stylus.Handler(stylserve.Options{
     SourceMaps: true, // dev: serve <name>.css.map + sourceMappingURL comment
 }))
 ```
+
+Responses carry a strong ETag; `If-None-Match` is read as RFC 9110 has it (a list of tags,
+weak comparison, `*`; v0.5.1+), and a match is a `304`.
 
 Or embed the stylesheets in the binary:
 

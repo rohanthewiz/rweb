@@ -3,6 +3,7 @@ package rweb_test
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -358,4 +359,37 @@ func TestCookieExports(t *testing.T) {
 		SameSite: rweb.SameSiteStrictMode,
 	}
 	assert.True(t, config.HttpOnly)
+}
+
+// A *Cookie shared by handlers (a template) is only read: the server's
+// defaults (Path, Secure under TLS, SameSite) go into a copy, so concurrent
+// requests do not race on it (go test -race) and it keeps the zero values it
+// was given. SetCookieWithOptions used to write the defaults into the
+// caller's struct (R-08).
+func TestSetCookieWithOptionsLeavesTheCookieAlone(t *testing.T) {
+	s := rweb.NewServer(rweb.ServerOptions{
+		TLS:    rweb.TLSCfg{UseTLS: true},
+		Cookie: rweb.CookieConfig{Path: "/app"},
+	})
+	tmpl := &rweb.Cookie{Name: "pref", Value: "dark"}
+	s.Get("/", func(ctx rweb.Context) error { return ctx.SetCookieWithOptions(tmpl) })
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				sc := s.Request("GET", "/", nil, nil).Header("Set-Cookie")
+				if !strings.Contains(sc, "Path=/app") || !strings.Contains(sc, "Secure") || !strings.Contains(sc, "SameSite=Lax") {
+					t.Errorf("Set-Cookie %q lacks the server's defaults", sc)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if tmpl.Path != "" || tmpl.Secure || tmpl.SameSite != 0 {
+		t.Errorf("the caller's cookie was changed: Path %q, Secure %v, SameSite %v", tmpl.Path, tmpl.Secure, tmpl.SameSite)
+	}
 }

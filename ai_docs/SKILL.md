@@ -151,8 +151,9 @@ Run returns an error wrapping `context.DeadlineExceeded`). It calls
 `signal.Stop` before returning, so a later SIGTERM ends the process normally.
 Because a clean stop returns nil, write `if err := s.Run(); err != nil { log.Fatal(err) }`,
 not `log.Fatal(s.Run())`, which prints `<nil>` and exits 1 on every Ctrl-C.
-`RunWithHttpsRedirect()` shuts down the HTTPS server and its redirector together;
-an error on either side stops both.
+`RunWithHttpsRedirect()` shuts down the HTTPS server and its redirector together (the
+redirector stops at once, while the HTTPS side drains: v0.5.1+); an error on either side
+stops both.
 
 Own listener / own lifecycle — `Serve` and `Shutdown` (net/http style):
 
@@ -583,7 +584,7 @@ cookie := &rweb.Cookie{
     Expires: time.Now().Add(30 * 24 * time.Hour),
     MaxAge:  30 * 24 * 60 * 60,
 }
-ctx.SetCookieWithOptions(cookie)
+ctx.SetCookieWithOptions(cookie) // reads cookie only; server defaults go into a copy (v0.5.1+)
 
 // Get cookie
 value, err := ctx.GetCookie("name")
@@ -1377,7 +1378,9 @@ Reading is single-owner: `ReadMessage` calls from two goroutines take turns
 calls `ws.Close` while the handler reads, the handler's `ReadMessage` returns
 the peer's answering close frame (`CloseMessage`) — or an error if the peer
 sends data first or never answers — and `Close` returns once it has, or after
-2 s. Once the peer's close frame has been read, any further `ReadMessage`
+2 s. Writing the close frame is bounded by the same 2 s (v0.5.1+), even with
+`WSOptions.WriteTimeout` off or longer, so a peer that stopped reading cannot hold
+`Close`, Shutdown's 1001 or the echo of the peer's close. Once the peer's close frame has been read, any further `ReadMessage`
 returns `ErrWebSocketAlreadyClosed` at once (v0.3.0+), so a loop that reads on
 past a `CloseMessage` ends instead of waiting. `Close` may also be called inside a ping, pong or `OnClose` handler; in an
 `OnClose` handler it answers the peer's close frame with its own code (without
