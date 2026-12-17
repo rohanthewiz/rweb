@@ -684,9 +684,11 @@ func TestSyntheticRequestBody(t *testing.T) {
 }
 
 // An event stream answering a POST whose body the handler left unread: the
-// body is read to its end before the stream starts, as it always was, so
-// the stream's disconnect detection does not take a late body byte for the
-// client leaving.
+// body is read to its end before the stream starts, so the stream's
+// disconnect detection does not take a late body byte for the client
+// leaving. That drain is the after-handler one (256 KB within 1 s): before
+// R-07 it had no limit, and a 600 KB body here still got its stream; now a
+// body past the drain refuses the stream (TestSSEUnreadBodyIsBounded).
 func TestSSEAfterUnreadBody(t *testing.T) {
 	s := NewServer()
 	s.Post("/events", func(ctx Context) error {
@@ -695,15 +697,71 @@ func TestSSEAfterUnreadBody(t *testing.T) {
 		ch <- SSEClose
 		return ctx.SetSSE(ch, "tick")
 	})
-	c := dialTest(t, serveTest(t, s, transports[0]), transports[0])
-	body := strings.Repeat("z", 600_000) // more than the after-handler drain takes
-	go func() {
-		_, _ = io.WriteString(c, fmt.Sprintf("POST /events HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n", len(body)))
-		_, _ = io.WriteString(c, body)
-	}()
-	got, _ := readUntilClosed(c)
-	if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.Contains(got, "data: one") {
-		t.Fatalf("stream not delivered: %q", got)
+	for _, body := range []string{strings.Repeat("z", 200_000), strings.Repeat("z", postHandlerDrainMax)} {
+		c := dialTest(t, serveTest(t, s, transports[0]), transports[0])
+		go func() {
+			_, _ = io.WriteString(c, fmt.Sprintf("POST /events HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n", len(body)))
+			_, _ = io.WriteString(c, body)
+		}()
+		got, _ := readUntilClosed(c)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 ") || !strings.Contains(got, "data: one") {
+			t.Fatalf("%d-byte body: stream not delivered: %.200q", len(body), got)
+		}
+	}
+}
+
+// An event stream whose request body is still unread after the handler,
+// and cannot be finished by the after-handler drain (256 KB within 1 s), is
+// refused: the stream's disconnect watch would end it on the first late
+// body byte (sendSSE), so it cannot start with body still to come. The
+// handler's hub registration is undone, the client gets the reason, and
+// the connection closes (R-07). Before, the drain read to the end, with no
+// limit and no time bound: a GET naming 10 MB and sending nothing held the
+// handler's goroutine and its hub registration until the client left, and
+// a client waiting on Expect: 100-continue was told to go on.
+func TestSSEUnreadBodyIsBounded(t *testing.T) {
+	chunked := fmt.Sprintf("%x\r\n%s\r\n", 300_000, strings.Repeat("c", 300_000))
+	cases := []struct {
+		name, head, body, want string
+	}{
+		{"named past the drain, nothing sent", "GET /events HTTP/1.1\r\nHost: test\r\nContent-Length: 10000000\r\n\r\n", "",
+			"HTTP/1.1 413 "},
+		{"stalled", "GET /events HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\n", "0123456789",
+			"HTTP/1.1 408 "},
+		{"chunked past the drain", "POST /events HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n", chunked,
+			"HTTP/1.1 413 "},
+		{"waiting for 100 Continue", "GET /events HTTP/1.1\r\nHost: test\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n", "",
+			"HTTP/1.1 417 "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := NewSSEHub()
+			defer hub.Close()
+			s := NewServer()
+			s.Get("/events", hub.Handler(s))
+			s.Post("/events", hub.Handler(s))
+			c := dialTest(t, serveTest(t, s, transports[0]), transports[0])
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			go func() {
+				_, _ = io.WriteString(c, tc.head)
+				_, _ = io.WriteString(c, tc.body)
+			}()
+			got, took := readUntilClosed(c)
+			if !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("response %.120q after %v, want %q", got, took, tc.want)
+			}
+			if strings.Contains(got, "100 Continue") || strings.Contains(got, "text/event-stream") {
+				t.Errorf("response %q: a refused stream sends no 100 Continue and no stream", got)
+			}
+			if took > 3*time.Second {
+				t.Errorf("refused after %v; the drain is bounded at 1 s", took)
+			}
+			for deadline := time.Now().Add(2 * time.Second); hub.ClientCount() != 0; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("hub still holds %d client(s) after the refusal", hub.ClientCount())
+				}
+			}
+		})
 	}
 }
 

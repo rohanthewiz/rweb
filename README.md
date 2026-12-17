@@ -395,6 +395,13 @@ api := s.Group("/api", rweb.MaxBody(1<<20))
   `Connection: close`. A client that sent `Expect: 100-continue` is only told to send the body
   when something reads it, so an upload a handler turns away (`401`, a `MaxBody` cap) is never
   sent.
+- **An event stream starts only once the request body is finished** (v0.5.1+): the stream's
+  disconnect detection would take a late body byte for the client leaving. A body the handler
+  left unread gets the same drain (up to 256 KB within 1 s); past it the stream is refused,
+  and the hub registration undone, with `413` (larger), `408` (slower) or `417` (the client is
+  waiting for `100 Continue`, which is not sent), then the connection closes. Read the body in
+  the handler (a POST that streams its answer) and none of this applies. Earlier versions read
+  any unread body to its end first, with no size or time limit.
 - `rweb.MaxBody(n)` is middleware (`s.Use`, `s.Group`): a `Content-Length` over `n` gets `413`
   before the rest of the chain runs, a chunked body when it passes `n`. It only lowers the cap;
   to give one route more room, raise `MaxRequestBodySize` and cap the other groups.

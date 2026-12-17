@@ -828,6 +828,10 @@ api := s.Group("/api", rweb.MaxBody(1<<20))         // per-group cap, 413 over i
 - An unread remainder is drained after the handler when small (≤ 256 KB within 1 s), keeping
   the connection; otherwise the response carries `Connection: close`. `100 Continue` is sent
   only when something reads the body.
+- An event stream (`SetSSE`, `SSEHandler`, `hub.Handler`) starts only once the request body is
+  finished (v0.5.1+). An unread body gets the same drain; past it the stream is refused (`413`
+  larger, `408` slower, `417` when the client waits for `100 Continue`) and the conn closed.
+  A POST that streams its answer should read its body in the handler.
 - `rweb.MaxBody(n)` (for `s.Use` / `s.Group`) only lowers the cap below `MaxRequestBodySize`.
   A `Content-Length` over `n` is refused before the rest of the chain; a chunked body when it
   passes `n`.

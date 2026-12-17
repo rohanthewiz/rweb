@@ -284,6 +284,26 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - Wire test sending `GET /events` with `Content-Length: 10MB` and stalling; assert the handler/connection exits promptly and `SSEHub.ClientCount()` returns to 0. A small body (< 256 KB, sent promptly) still gets its stream. `Expect: 100-continue` on an SSE GET receives no `100 Continue`.
 
+> **Status (2026-12-17): done.** Reproduced first:
+> - Three of the new cases got no answer within 5 s: 10 MB named and nothing sent, 10 of 100 bytes then a stall, and a 300 KB chunk.
+> - `Expect: 100-continue` got `100 Continue`, then a wait for the body.
+>
+> The fix:
+> - **New `settleEventStreamBody`** (request_body.go, with a table) replaces `drainBody(-1, 0)`. It runs the same drain as any other response, `drainBody(postHandlerDrainMax, postHandlerDrainTimeout)`, which sets `started` itself, so `startBody` never runs and no 100 Continue goes out.
+> - **On a finished body, the stream starts.** Otherwise the stream is refused through the new `refuseEventStream`:
+>   - 413 when the drain stopped at its byte budget, or never started (a named size over 256 KB);
+>   - 408 when it timed out (`errBodyAbandoned`);
+>   - a failed body still goes to `refuseBody` (400, or nothing if the client left).
+> - **Every refusal** goes through `dropResponse` (which runs `sseCleanup`, undoing the hub registration), then the canned response and `lingerClose`. The log line is Debug, as for a refused body.
+> - **`Expect: 100-continue` gets 417 at once, without draining.** The plan left this open. The other answer, draining without the 100, would race with the client's own wait: curl sends the body anyway after 1 s, the drain's own limit. 417 tells a client to send again without the expectation (libcurl does), and a small body then goes through.
+> - **Not only GET.** The plan's review said a body has no use on an event stream; a POST that streams its answer (an LLM-style API) is the exception. Its handler normally reads the body, and then none of this applies; one that doesn't still gets up to 256 KB through.
+> - **Docs:** the documented behaviour was reversed, so `settleBody`'s table and the old comment were rewritten (ground rule 6), and README, SKILL.md and CLAUDE.md were updated.
+>
+> Tests (request_body_test.go):
+> - `TestSSEUnreadBodyIsBounded`: four wire cases. Each asserts the status, no `100 Continue`, no stream, an answer within 3 s and `ClientCount()` back to 0.
+> - `TestSSEAfterUnreadBody` asserted the old unbounded drain (a 600 KB body got its stream). It now sends 200 KB and exactly 256 KB, and both get their stream.
+> - 7 deliberate breaks were all caught: no 417 check, a timeout answered with 413, no byte budget, the old unbounded drain, the stream started anyway, the hub left registered, a small body refused.
+
 ---
 
 ## Phase 3 — Protocol, Concurrency & Lifecycle Hardening

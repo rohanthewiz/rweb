@@ -770,8 +770,10 @@ func bodyRefusal(err error) (wire string, status int) {
 //	                                    Connection: close   after the response
 //	100 Continue never sent             the handler's,      lingering close
 //	                                    Connection: close
-//	unread, event stream to follow      the stream          (read to its end first,
-//	                                                        as before N-057)
+//	unread, event stream to follow,     the stream          drained first
+//	≤ 256 KB arriving in 1 s
+//	unread, event stream to follow,     408/413/417         lingering close
+//	more, slower, or 100 Continue owed  (settleEventStreamBody)
 //	unread, ≤ 256 KB arriving in 1 s    the handler's       kept (drained)
 //	unread, more or slower              the handler's,      lingering close
 //	                                    Connection: close
@@ -820,17 +822,10 @@ func (s *Server) settleBody(ctx *context, respWriter io.Writer) (respond bool) {
 
 	// Part or all of the body is still on the wire, unread.
 
-	// An event stream's disconnect detection reads the connection
-	// (sendSSE), and would take a body byte arriving later for a sign of
-	// life it is not. Such a request keeps the old behaviour: the body is
-	// read to its end, whatever its size, before the stream starts.
+	// An event stream cannot start with body still to come: see
+	// settleEventStreamBody.
 	if ctx.sseEventsChan != nil && req.method != consts.MethodHead {
-		req.drainBody(-1, 0)
-		if req.bodyFailed() {
-			s.refuseBody(ctx, respWriter)
-			return false
-		}
-		return true
+		return s.settleEventStreamBody(ctx, respWriter)
 	}
 
 	// The client was told to wait for 100 Continue and never got it. It
@@ -853,6 +848,85 @@ func (s *Server) settleBody(ctx *context, respWriter io.Writer) (respond bool) {
 	req.connClose = true
 	lb.linger = true
 	return true
+}
+
+// settleEventStreamBody is settleBody for a handler that set up an event
+// stream and left (part of) the body unread. It reports whether the stream
+// is to start.
+//
+// The stream's disconnect detection reads the connection and ends the
+// stream on the first byte it gets (sendSSE), so a body byte arriving after
+// the stream started would end it for a client that never left. The stream
+// starts only once the body is finished, and finishing it is the same
+// bounded drain any other response gets (256 KB within 1 s). A body the
+// drain cannot finish refuses the stream:
+//
+//	unread body                            answer, then a lingering close
+//	───────────                            ──────────────────────────────
+//	finished by the drain                  the stream
+//	client waiting for 100 Continue        417, without draining
+//	more than 256 KB (named, or sent)      413
+//	not finished within 1 s                408
+//	failed (bad chunk, client gone)        as refuseBody: 400, or nothing
+//
+// Until R-07 the body was read to its end whatever its size, with no time
+// bound (ReadTimeout is off by default): a GET naming 10 MB and sending
+// nothing held the handler's goroutine, and its SSEHub registration, until
+// the client left. A body has no use on an event stream; the one way a
+// client meets these refusals is a handler that set up a stream without
+// reading the body of a POST, and up to 256 KB of that still goes through.
+//
+// No 100 Continue is sent: a drain never starts the body (drainBody), and
+// asking a client for a body only to throw it away is no use. A client
+// waiting for one is refused at once with 417, which says to send again
+// without the expectation (libcurl does). Draining instead would race with
+// the client's own wait: curl sends the body anyway after 1 s, the drain's
+// own limit.
+//
+// Every refusal drops the handlers' response, which runs the stream's
+// cleanup (dropResponse), so an SSEHub registration is undone.
+func (s *Server) settleEventStreamBody(ctx *context, respWriter io.Writer) bool {
+	req := &ctx.request
+	if req.lazy.continueOwed {
+		s.refuseEventStream(ctx, respWriter, consts.HTTPExpectationFailed, consts.StatusExpectationFailed,
+			"the client is waiting for 100 Continue")
+		return false
+	}
+	req.drainBody(postHandlerDrainMax, postHandlerDrainTimeout)
+	switch {
+	case req.bodyComplete():
+		return true
+	case req.bodyFailed():
+		s.refuseBody(ctx, respWriter)
+	case req.lazy.err == errBodyAbandoned: // drainBody's timeout
+		s.refuseEventStream(ctx, respWriter, consts.HTTPRequestTimeout, consts.StatusRequestTimeout,
+			"the body did not arrive within the drain's time")
+	default: // drainBody stopped at its byte budget, or did not start
+		s.refuseEventStream(ctx, respWriter, consts.HTTPPayloadTooLarge, consts.StatusRequestEntityTooLarge,
+			"the body is larger than the drain takes")
+	}
+	return false
+}
+
+// refuseEventStream answers, in place of an event stream, a request whose
+// body settleEventStreamBody could not finish: the canned response (wire),
+// then a lingering close, since the client may still be sending. A
+// synthetic request (no connection) gets the status in its Response. The
+// log line is Debug: the client's doing, as for a refused body.
+func (s *Server) refuseEventStream(ctx *context, respWriter io.Writer, wire string, status int, why string) {
+	s.dropResponse(ctx)
+	if s.options.Debug {
+		s.log.Debug("rweb: event stream not started: its request body is unread",
+			"method", ctx.request.method, "path", ctx.request.path, "status", status, "reason", why)
+	}
+	if ctx.conn == nil {
+		ctx.response.headers = ctx.response.headers[:0]
+		ctx.response.body = ctx.response.body[:0]
+		ctx.response.SetStatus(status)
+		return
+	}
+	_, _ = io.WriteString(respWriter, wire)
+	lingerClose(ctx.conn)
 }
 
 // dropResponse discards whatever the handlers prepared, for a request that
