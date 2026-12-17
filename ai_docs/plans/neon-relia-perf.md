@@ -585,6 +585,35 @@ Every item here lands only if interleaved runs show a clear, repeatable time win
 
 **Benchmark:** `BenchmarkGetCookie` (single and multi-cookie headers) comparing before/after ns/op (gate) and allocs/op.
 
+> **Status (2026-12-17): done, gate passed.**
+>
+> **Benchmark** (new `BenchmarkGetCookie`, cookie_bench_test.go): keep-alive, with one cookie, a browser's four, and sixteen. Each has an "unread" twin whose handler reads no cookie, so read minus unread is everything parsing costs.
+>
+> **Ceiling first:** parsing was 5.0 % / 4.3 % / 12.6 % of ns/op, and 7.1 % / 6.8 % / 19.2 % of CPU. So no parser could clear 5 % on wall time for the browser case. The rule was fixed before measuring: land if sixteen clears 5 % on ns and CPU and the others are not slower.
+>
+> **Gate results:**
+>
+> | run | sixteen ns/op | sixteen CPU |
+> | --- | --- | --- |
+> | first 10 rounds | −7.5 % | −15.1 % |
+> | second 10, order swapped, load ~16 | −4.5 % | −10.4 % |
+> | **pooled 20** | **−8.0 %** (faster in 15/20 paired rounds) | **−15.1 %** (20/20) |
+>
+> Allocations for sixteen went from 40 to 4. Pooled, single moved −1.1 % ns / −3.8 % CPU and browser +0.3 % / −4.5 %.
+>
+> **Change:**
+> - `parseCookies` is a step-for-step port of net/http's `readCookies` (Go 1.26) into `parsedCookies map[string]string` (it was `map[string]*Cookie`). It uses `textproto.TrimString`, `isValidHeaderKey` (the same tchar set as `httpguts.ValidHeaderFieldName`) and the new `requestCookieValue` (= `parseCookieValue(raw, true)`).
+> - The 3000-cookie limit is kept (`maxRequestCookies`; `GODEBUG=httpcookiemaxnum` is not read).
+> - `DeleteCookie` no longer looks up the request cookie's Path/Domain, which a request cookie never has, so the result is the same: "/" and "".
+> - `newCookieFromStd` (Cookie.go) had no other caller and was removed.
+>
+> **Tests** (cookie_parse_test.go):
+> - `TestCookieParseMatchesNetHTTP`: a differential corpus of 20 inputs. It covers quotes, empty and invalid names, invalid value bytes including DEL, NUL, backslash and UTF-8, duplicates across lines, CR/LF, `=` in values, untrimmed values, and 3000/3001 cookies over one and two lines.
+> - `TestCookieParseHeaderCaseAndNoCookie`.
+> - `FuzzCookieParse`: two lines against net/http. 3.57 M executions in 60 s, no difference.
+>
+> **Breaks:** 9 deliberate breaks, all caught.
+
 ---
 
 ### P-06 · Batch `crypto/rand.Read` for WebSocket client frame masking · impact low · gate: ≥ 5% on client-role `BenchmarkWSEcho`

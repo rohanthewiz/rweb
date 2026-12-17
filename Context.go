@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
+	"net/textproto"
 	"strings"
 
 	"github.com/rohanthewiz/rweb/consts"
@@ -202,7 +202,7 @@ type context struct {
 	// Request-scoped key-value storage for passing data between handlers
 	data map[string]any
 	// Parsed cookies from request (lazy-loaded)
-	parsedCookies map[string]*Cookie
+	parsedCookies map[string]string
 	// Whether cookies have been parsed from the request
 	cookiesParsed bool
 	// Underlying network connection (for WebSocket upgrades)
@@ -680,40 +680,89 @@ func (ctx *context) parseCookies() {
 	ctx.cookiesParsed = true
 
 	// Every Cookie line, not only the first (R-06). RFC 6265 §5.4 has a user
-	// agent send one, but an intermediary may split them, and net/http,
-	// which parses them below, reads every line. A request without the
-	// header (most API calls) costs no allocation: the map is made only
-	// when a line is found.
-	var header http.Header
+	// agent send one, but an intermediary may split them, and net/http reads
+	// every line. First a count, as net/http makes it: a request with more
+	// than maxRequestCookies (counting one per ";" plus one, per line) has
+	// none at all. A request without the header (most API calls) stops here
+	// with no allocation: the map is made only for a cookie found.
+	lines, count := 0, 0
 	for _, h := range ctx.request.headers {
-		if strings.EqualFold(h.Key, "Cookie") && h.Value != "" {
-			if header == nil {
-				header = make(http.Header, 1)
-			}
-			header.Add("Cookie", h.Value)
+		if h.Value != "" && strings.EqualFold(h.Key, "Cookie") {
+			lines++
+			count += strings.Count(h.Value, ";") + 1
 		}
 	}
-	if header == nil {
+	if lines == 0 || count > maxRequestCookies {
 		return
 	}
 
-	// parse cookies using net/http for compatibility
-	request := http.Request{Header: header}
-
-	cookies := request.Cookies()
-	if len(cookies) == 0 {
-		return
+	// net/http's readCookies (Go 1.26), step for step, into the map. It
+	// used to be called through an http.Request built for the purpose,
+	// which cost an http.Header, the Request, a *http.Cookie per cookie and
+	// a *Cookie per cookie to convert it into (P-03). A request cookie is a
+	// name and a value only (RFC 6265 §4.2.1), so the map holds the value:
+	//
+	//	Cookie: a=1; b="x"; =z; c d=2; e="3 4"
+	//	        a=1 ✓   b=x ✓ (quotes off)   =z ✗ (empty name)
+	//	        "c d" ✗ (not a token)   e="3 4" → 3 4 ✓ (a space is allowed)
+	//
+	// Pairs are cut at ";" and trimmed (textproto.TrimString: space, tab,
+	// CR, LF), the name is cut at the first "=" and trimmed and must be a
+	// token (isValidHeaderKey is the same tchar rule as httpguts'), and the
+	// value, untrimmed, loses one pair of surrounding quotes and must then
+	// be cookie-octets only (requestCookieValue). A pair that fails is
+	// skipped, as net/http skips it. A later pair of the same name replaces
+	// an earlier one, as the map built from net/http's slice did.
+	for _, h := range ctx.request.headers {
+		if h.Value == "" || !strings.EqualFold(h.Key, "Cookie") {
+			continue
+		}
+		line := textproto.TrimString(h.Value)
+		var part string
+		for len(line) > 0 {
+			part, line, _ = strings.Cut(line, ";")
+			part = textproto.TrimString(part)
+			if part == "" {
+				continue
+			}
+			name, val, _ := strings.Cut(part, "=")
+			name = textproto.TrimString(name)
+			if !isValidHeaderKey(name) {
+				continue
+			}
+			val, ok := requestCookieValue(val)
+			if !ok {
+				continue
+			}
+			if ctx.parsedCookies == nil {
+				ctx.parsedCookies = make(map[string]string)
+			}
+			ctx.parsedCookies[name] = val
+		}
 	}
+}
 
-	// lazy initialize the parsed cookies map
-	if ctx.parsedCookies == nil {
-		ctx.parsedCookies = make(map[string]*Cookie)
-	}
+// maxRequestCookies is net/http's default limit on the cookies of one
+// request (defaultCookieMaxNum): past it a request has no cookies, so a
+// head stuffed with thousands cannot make the server build thousands of
+// map entries. net/http lets GODEBUG=httpcookiemaxnum change it; rweb
+// keeps the default.
+const maxRequestCookies = 3000
 
-	// convert standard cookies to rweb cookies
-	for _, c := range cookies {
-		ctx.parsedCookies[c.Name] = newCookieFromStd(c)
+// requestCookieValue is net/http's parseCookieValue(raw, true): one pair of
+// surrounding double quotes is removed, and what is left must be all
+// cookie-octets (validCookieValueByte: 0x20-0x7E except '"', ';' and the
+// backslash). The space is allowed, as net/http allows it.
+func requestCookieValue(raw string) (string, bool) {
+	if len(raw) > 1 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = raw[1 : len(raw)-1]
 	}
+	for i := 0; i < len(raw); i++ {
+		if b := raw[i]; b < 0x20 || b >= 0x7f || b == '"' || b == ';' || b == '\\' {
+			return "", false
+		}
+	}
+	return raw, true
 }
 
 // SetCookie sets a cookie with the given name and value using secure defaults.
@@ -812,7 +861,7 @@ func (ctx *context) GetCookie(name string) (string, error) {
 		return "", errors.New("cookie not found")
 	}
 
-	cookie, exists := ctx.parsedCookies[name]
+	value, exists := ctx.parsedCookies[name]
 	if !exists {
 		return "", errors.New("cookie not found")
 	}
@@ -825,11 +874,11 @@ func (ctx *context) GetCookie(name string) (string, error) {
 			return "", ctx.server.cookieAEADErr
 		}
 		if aead := ctx.server.cookieAEAD; aead != nil {
-			return openCookieValue(aead, name, cookie.Value)
+			return openCookieValue(aead, name, value)
 		}
 	}
 
-	return cookie.Value, nil
+	return value, nil
 }
 
 // GetCookieAndClear retrieves a cookie value and immediately deletes it.
@@ -850,22 +899,15 @@ func (ctx *context) GetCookieAndClear(name string) (string, error) {
 }
 
 // DeleteCookie removes a cookie by setting MaxAge=-1.
+//
+// The deletion goes out with Path "/" and no Domain. It used to copy them
+// from the request's cookie of that name, but a request cookie has neither
+// (RFC 6265 §4.2.1: name and value only; net/http's parser never set
+// them), so that was always "/" and "" too. A cookie set with another Path
+// or a Domain is deleted with SetCookieWithOptions, MaxAge -1 and the same
+// Path and Domain.
 func (ctx *context) DeleteCookie(name string) error {
-	// get the existing cookie to preserve path and domain
-	ctx.parseCookies()
-
-	var path, domain string
-	if ctx.parsedCookies != nil {
-		if existing, ok := ctx.parsedCookies[name]; ok {
-			path = existing.Path
-			domain = existing.Domain
-		}
-	}
-
-	// if no existing cookie found, use defaults
-	if path == "" {
-		path = "/"
-	}
+	path, domain := "/", ""
 
 	// create a deletion cookie
 	cookie := &Cookie{

@@ -80,35 +80,6 @@ func (c *Cookie) ToStdCookie() *http.Cookie {
 	return cookie
 }
 
-// newCookieFromStd creates an RWeb Cookie from a standard net/http.Cookie.
-// Used internally for parsing cookies from request headers.
-func newCookieFromStd(c *http.Cookie) *Cookie {
-	cookie := &Cookie{
-		Name:     c.Name,
-		Value:    c.Value,
-		Path:     c.Path,
-		Domain:   c.Domain,
-		Expires:  c.Expires,
-		MaxAge:   c.MaxAge,
-		Secure:   c.Secure,
-		HttpOnly: c.HttpOnly,
-	}
-
-	// convert http.SameSite to SameSiteMode
-	switch c.SameSite {
-	case http.SameSiteLaxMode:
-		cookie.SameSite = SameSiteLaxMode
-	case http.SameSiteStrictMode:
-		cookie.SameSite = SameSiteStrictMode
-	case http.SameSiteNoneMode:
-		cookie.SameSite = SameSiteNoneMode
-	default:
-		cookie.SameSite = SameSiteDefaultMode
-	}
-
-	return cookie
-}
-
 // CookieConfig holds server-wide default settings for cookies.
 // These defaults are applied to all cookies unless overridden.
 type CookieConfig struct {

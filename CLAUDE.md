@@ -87,6 +87,7 @@ curl http://localhost:8080/some-json
 - **File Uploads**: Handled via `GetFormFile()` on Request (form parsed from the connection as a stream), or `Request().BodyReader()` for a raw upload
 - **Multiple Response Types**: JSON, HTML, Text, CSS, File responses
 - **Context Data Storage**: Request-scoped data storage for auth, sessions, etc.
+- **Request cookies**: `parseCookies` (Context.go) is a port of net/http's `readCookies` (Go 1.26) straight into `parsedCookies map[string]string` (P-03; it built an `http.Request` and two cookie structs per cookie): every `Cookie` line, pairs cut at `;` and trimmed, token names (`isValidHeaderKey`), `requestCookieValue` (one pair of quotes off, cookie-octets only), a later duplicate wins, more than `maxRequestCookies` (3000, net/http's default; `GODEBUG=httpcookiemaxnum` is not read) means none. `cookie_parse_test.go` holds it to net/http (a corpus and `FuzzCookieParse`); if Go changes its parser, change the port with it. A request cookie has no Path/Domain, so `DeleteCookie` sends Path "/" and no Domain
 
 ### Context Data Storage
 
