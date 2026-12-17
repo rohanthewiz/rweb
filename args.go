@@ -24,8 +24,11 @@ func AcquireArgs() *Args {
 // ReleaseArgs returns the object acquired via AcquireArgs to the pool.
 //
 // Do not access the released Args object, otherwise data races may occur.
+//
+// An Args that grew past the retention caps (see resetCapped) gives that
+// memory back rather than taking it into the pool.
 func ReleaseArgs(a *Args) {
-	a.Reset()
+	a.resetCapped()
 	argsPool.Put(a)
 }
 
@@ -57,6 +60,53 @@ type argsKV struct {
 // Reset clears query args.
 func (a *Args) Reset() {
 	a.args = a.args[:0]
+}
+
+// resetCapped is Reset for an Args kept for reuse: by Context.Clean for a
+// request's query and form args, and by ReleaseArgs for the pool.
+//
+// Reset keeps everything an Args grew: the scratch buffer (Parse's copy of
+// its input, QueryString's output), the slot array, and each slot's key and
+// value arrays, which allocArg hands to the next parse to append into
+// (decodeArgAppend(kv.key[:0], ...)). That reuse is why a warm context
+// parses a form without allocating. But each of them is as large as the
+// largest input it ever took, and a request decides that: a 1 MB query of
+// 100,000 empty args leaves ~120,000 slots (6.7 MB) behind, and one 1 MB
+// form value a 1 MB array in its slot, pinned in a pooled context for good.
+//
+// So past the caps, the part that grew is let go and the next parse starts
+// again from nothing:
+//
+//	buf                                    > maxRetainedBuf      -> nil
+//	slots, cap(args)                       > maxRetainedHeaders  -> nil
+//	key + value arrays of all those slots  > maxRetainedBuf      -> slots nil
+//
+// The arrays are summed over every slot up to the capacity, not to len:
+// slots past len keep theirs too, and Del moves a deleted slot there with
+// its arrays intact, so len says nothing about what is held. That is a loop
+// over at most maxRetainedHeaders slots (a few for a typical request, none
+// for an Args never used). Past the sum the slots go whole rather than one
+// array at a time: one rule, for a case that takes an unusual request.
+//
+// What stays (within the caps) still holds the last input's bytes past len.
+// No accessor reads past len, and the next parse overwrites them.
+func (a *Args) resetCapped() {
+	a.args = a.args[:0]
+	if cap(a.buf) > maxRetainedBuf {
+		a.buf = nil
+	}
+	if cap(a.args) > maxRetainedHeaders {
+		a.args = nil
+		return
+	}
+	held := 0
+	slots := a.args[:cap(a.args)]
+	for i := range slots {
+		held += cap(slots[i].key) + cap(slots[i].value)
+	}
+	if held > maxRetainedBuf {
+		a.args = nil
+	}
 }
 
 // CopyTo copies all args to dst.

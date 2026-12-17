@@ -244,6 +244,28 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 **Tests:**
 - Extend `buffer_retention_test.go` to verify `postArgs`, `queryArgs`, `params`, `parsedCookies`, `data`, and `wsDeflate` (`dict` and `wbuf`) all release oversized backing storage.
 
+> **Status (2026-12-17): done.** The four new tests failed first on `d73c84c`, as described above:
+> - a 1 MB form or query value kept 1 MB in its slot, and the query's copy 1 MB more;
+> - 20,000 empty args kept 1.1 MB of slots;
+> - the params array still held `id="42"` after a miss;
+> - maps of 2,000 cookies or values were kept;
+> - the client's window held 1 MB after a 1 MB message, and the compressor 2.5 MB after a 2 MB one.
+>
+> The fixes:
+> - **`Args`:** new `resetCapped` (args.go), used by `Clean` and `ReleaseArgs`. It applies three caps: the buffer (> `maxRetainedBuf` → nil), the slot count (> `maxRetainedHeaders` → nil), and the slots' key + value arrays summed over **every slot up to the capacity** (> `maxRetainedBuf` → slots nil).
+>   - Not only to len, because `Del` parks a deleted slot past len with its arrays intact.
+>   - The slots go whole rather than one array at a time: one rule, for a case that takes an unusual request.
+>   - Slots kept within the caps still hold the last input's bytes past len. No accessor reads them, so they aren't zeroed: zeroing would undo the reuse.
+> - **`params`, changed from the plan:**
+>   - **Zeroed, not `clear`ed.** `clear(ctx.params[:cap])` cost **30 ns per `Clean`** on arm64 (20.8 → 50.4 ns in `BenchmarkClean`): a 256-byte memclr. The same clear in isolation measured 7 ns, and right after a write to the array 36–61 ns, so it is likely the CPU's cache-line zeroing (DC ZVA) on a line just written. Instead, `Clean` zeroes from slot 0 up to the first zero slot. That is exact: lookups append from index 0, and every value they write is non-empty (an empty `:param` is refused since R-05, and a wildcard is saved only with path left). Result: 20.5 → 23.0 ns.
+>   - **No capacity cap.** It isn't client-controlled: a lookup appends at most one value per `:param` of a registered route, so the capacity never exceeds the widest route.
+> - **Maps:** new `maxRetainedMapEntries` (256). Past it, `ctx.data` / `parsedCookies` are set to nil, and their accessors (all of which already handle nil) remake them; within it, they are emptied as before. The count is taken at `Clean`, so it is the peak for `parsedCookies` (filled once, from the header). `ctx.data` emptied by the handler's own `Delete` calls is the one blind spot, and those are the app's own keys, not a client's (noted on the constant).
+> - **`wsDeflate`:**
+>   - `decompress` allocates `dict` once at 2 × `maxWindow`. A message of a window or more replaces it with its tail; a shorter one is appended and cut, which always fits, so `dict` never reallocates.
+>   - New `wsDeflate.trim`, called from `flushFrames` next to `WSConn.wbuf`'s cap, lets go of a compressor buffer over `maxRetainedWriteBuf`. It runs after the frame copy, since `compress`'s result points into the buffer until then. The `flate.Writer` writes through `&d.wbuf`, so replacing the field's value is safe.
+> - **Tests** (buffer_retention_test.go): `TestCleanReleasesOversizedArgs` (one case per cap), `TestCleanKeepsSmallArgs`, `TestCleanZeroesParams` (a hit, and a miss that wrote past len), `TestCleanReplacesLargeMaps` (large replaced, small kept by identity, accessors fine after), `TestDeflateKeepsNoLargeBuffers` (window bound and contents across a full window plus one byte short of one, compressor buffer, connection still working). New `BenchmarkClean`.
+> - **Breaks:** 19 deliberate breaks across the caps, the scan extent, the map rules, the window and the trim. All were caught; one caught only at build (removing the zeroing loop left the `rtr` import unused). Two test cases were tightened along the way: "many args" now holds slots without arrays, so only the slot cap catches it, and the window case adds a message one byte short of the window, which only the fixed allocation fits.
+
 ---
 
 ### R-07 · Unbounded unread-body drain on SSE endpoints · priority medium

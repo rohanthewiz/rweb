@@ -41,7 +41,7 @@ curl http://localhost:8080/some-json
 
 ### Core Components
 - **Server.go**: Main server implementation with TLS support
-- **Context.go**: Request/Response context interface - central to all handlers
+- **Context.go**: Request/Response context interface - central to all handlers. Contexts are pooled, and `Clean` keeps nothing a request grew past the retention caps (R-02): buffers over `maxRetainedBuf` (256 KB) and header lists over `maxRetainedHeaders` (256) are dropped, query/form `Args` go through `Args.resetCapped` (buffer, slot count, and the key/value arrays summed over every slot up to the capacity, since `Del` parks slots past len), `ctx.data`/`parsedCookies` holding over `maxRetainedMapEntries` (256) are set to nil (a map never shrinks; their accessors remake them), and params are zeroed from slot 0 to the first zero slot (the router writes past len on a miss; `clear` of the whole array measured 30 ns on arm64). A new pooled field that a request can grow needs the same treatment; `buffer_retention_test.go` has a test per field and `BenchmarkClean`
 - **Request.go/Response.go**: HTTP request and response handling
 - **core/rtr/**: Radix tree router for high-performance route matching
 - **middleware.go**: Middleware chain implementation
@@ -124,7 +124,7 @@ s.Get("/profile", func(ctx rweb.Context) error {
 ```
 
 **Notes:**
-- Data is automatically cleared between requests via `Clean()` method
+- Data is automatically cleared between requests via `Clean()` method (a map that held more than 256 entries is dropped, and made again by the next `Set`)
 - Thread-safe within a request (each context is used by one goroutine)
 - Map is lazily initialized on first `Set()` call
 

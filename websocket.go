@@ -1356,13 +1356,17 @@ func (ws *WSConn) writeFrame(opcode int, data []byte) error {
 }
 
 // flushFrames sends what appendFrame assembled in wbuf, under the write
-// deadline, and lets go of an oversized buffer. Callers hold writeMutex.
+// deadline, and lets go of an oversized buffer, the compressor's included.
+// Callers hold writeMutex.
 func (ws *WSConn) flushFrames() error {
 	defer func() {
 		if cap(ws.wbuf) > maxRetainedWriteBuf {
 			ws.wbuf = nil
 		} else {
 			ws.wbuf = ws.wbuf[:0]
+		}
+		if ws.deflate != nil {
+			ws.deflate.trim()
 		}
 	}()
 	if ws.writeErr != nil {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/rohanthewiz/rweb/consts"
+	"github.com/rohanthewiz/rweb/core/rtr"
 )
 
 // Context is the interface for a request and its response.
@@ -252,6 +253,25 @@ const maxRetainedBuf = 256 << 10
 // array without allocating.
 const maxRetainedHeaders = 256
 
+// maxRetainedMapEntries is the most entries a pooled context's request maps
+// (ctx.data, parsedCookies) may have held and still be kept for the next
+// request.
+//
+// A Go map never shrinks: neither delete nor clear gives back its buckets,
+// so an emptied map is as large as the most it ever held. A Cookie header can
+// carry hundreds of thousands of cookies inside MaxHeaderBytes, and a map
+// that took them would stay that size in the pool. Past this many entries
+// Clean drops the map instead (its accessors make it again on first use);
+// within it, the map is emptied and reused. Real requests carry tens of
+// cookies and handlers store tens of values; 256 entries is a few KB.
+//
+// The count is taken at Clean, so it is the peak only for a map nothing
+// deletes from. True of parsedCookies (filled once, from the header); for
+// ctx.data, a handler that stores many values and Deletes them before
+// returning leaves a large empty map behind. That is the app's own doing
+// with its own keys, not a client's.
+const maxRetainedMapEntries = 256
+
 // Clean resets the context for reuse in the next request.
 // This is called between requests to avoid allocating new context objects.
 // It clears all request/response data while preserving the underlying
@@ -319,6 +339,34 @@ func (ctx *context) Clean() {
 	// A body stream still pending here was never sent (an error path, or a
 	// synthetic request whose caller never read Body); release it.
 	ctx.response.closeBodyStream()
+
+	// Zero the params the request wrote, up to where they end rather than
+	// to len: unlike the header lists, values are written past len. A
+	// lookup that misses or falls back has appended the values it captured
+	// on the way and then cut the slice back (rtr's walk), and the 405
+	// probe uses this array as scratch (allowedMethods). Left there, those
+	// strings would keep the request's path reachable from a pooled context.
+	//
+	// What was written is a prefix of the array: every lookup appends from
+	// index 0 (a request starts with no params), and each slot it fills has
+	// a non-empty Value (a :param never takes an empty segment, a wildcard
+	// never an empty remainder). Past it, every slot is zero: never written,
+	// or zeroed by an earlier Clean. So the loop stops at the first zero
+	// slot, after one or two for most requests:
+	//
+	//	before: [id=42][x=7][  0  ][  0  ]...   (len 0 after a miss)
+	//	after:  [  0  ][  0 ][  0  ][  0  ]...   two slots zeroed, one tested
+	//
+	// clear of the whole capacity (8 slots, 256 bytes) measured 30 ns in
+	// BenchmarkClean on arm64, more than the rest of Clean together; a
+	// store per slot is about 1.5 ns.
+	//
+	// The capacity needs no cap of its own: a lookup appends at most one
+	// value per :param of a route the app registered, so no request can grow
+	// it past the widest route (8 for every route but rare ones).
+	for i, all := 0, ctx.params[:cap(ctx.params)]; i < len(all) && all[i] != (rtr.Parameter{}); i++ {
+		all[i] = rtr.Parameter{}
+	}
 	ctx.params = ctx.params[:0]
 
 	// ContentType is a cached []byte shortcut populated when the
@@ -333,13 +381,14 @@ func (ctx *context) Clean() {
 	// Resetting only the flag is not enough: parsePostArgs early-returns
 	// when Content-Type isn't urlencoded, so the next request (e.g. a GET)
 	// would see the previous request's args via GetPostValue → PostArgs,
-	// which returns &req.postArgs unconditionally.
+	// which returns &req.postArgs unconditionally. resetCapped, not Reset:
+	// it also lets go of what a large form grew (see resetCapped).
 	ctx.parsedPostArgs = false
-	ctx.request.postArgs.Reset()
+	ctx.request.postArgs.resetCapped()
 
 	// Same treatment for the cached query args (parsed lazily by QueryParam)
 	ctx.parsedQueryArgs = false
-	ctx.request.queryArgs.Reset()
+	ctx.request.queryArgs.resetCapped()
 
 	// Reset middleware chain position
 	ctx.handlerIndex = 0
@@ -350,8 +399,12 @@ func (ctx *context) Clean() {
 	// Cleanup any multipart form data (releases file handles)
 	ctx.request.CleanupMultipartForm()
 
-	// Clear custom data map but keep it allocated for reuse
-	if ctx.data != nil {
+	// Clear custom data map but keep it allocated for reuse, unless it held
+	// more than maxRetainedMapEntries: a map keeps the buckets of the most it
+	// ever held, so that one is dropped instead (Set makes it again).
+	if len(ctx.data) > maxRetainedMapEntries {
+		ctx.data = nil
+	} else if ctx.data != nil {
 		for k := range ctx.data {
 			delete(ctx.data, k)
 		}
@@ -359,7 +412,11 @@ func (ctx *context) Clean() {
 
 	// Reset cookie state
 	ctx.cookiesParsed = false
-	if ctx.parsedCookies != nil {
+	if len(ctx.parsedCookies) > maxRetainedMapEntries {
+		// A Cookie header of many cookies grew it; see maxRetainedMapEntries.
+		// parseCookies makes it again on first use.
+		ctx.parsedCookies = nil
+	} else if ctx.parsedCookies != nil {
 		// clear the map but keep it allocated for reuse
 		for k := range ctx.parsedCookies {
 			delete(ctx.parsedCookies, k)

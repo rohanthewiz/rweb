@@ -242,10 +242,40 @@ func (d *wsDeflate) decompress(p []byte, limit int64) ([]byte, error) {
 	}
 	if !d.readNoContext {
 		// The peer's window is its last 32 KB of input across messages.
-		d.dict = append(d.dict, out...)
-		if len(d.dict) > maxWindow {
-			d.dict = append(d.dict[:0], d.dict[len(d.dict)-maxWindow:]...)
+		//
+		// dict is allocated once at twice the window, and nothing here ever
+		// needs more: what it holds (at most maxWindow) plus a message
+		// shorter than the window fits, and a message of a window or more
+		// replaces it with the message's tail, without being appended first.
+		// Appending a large message whole, as this used to, grew dict to
+		// the message's size, and copying the tail back into dict[:0] kept
+		// that array for the rest of the connection: one 10 MB message, 10
+		// MB pinned (R-02). Only the client role gets here; the server always
+		// negotiates client_no_context_takeover.
+		if d.dict == nil {
+			d.dict = make([]byte, 0, 2*maxWindow)
+		}
+		if len(out) >= maxWindow {
+			d.dict = append(d.dict[:0], out[len(out)-maxWindow:]...)
+		} else {
+			d.dict = append(d.dict, out...)
+			if len(d.dict) > maxWindow {
+				d.dict = append(d.dict[:0], d.dict[len(d.dict)-maxWindow:]...)
+			}
 		}
 	}
 	return out, nil
+}
+
+// trim lets go of an output buffer one large message grew past
+// maxRetainedWriteBuf, as flushFrames does for WSConn.wbuf; the next
+// message starts a new one. flushFrames calls it once the frames are
+// written, since compress's result points into wbuf until appendFrame has
+// copied it. Replacing the field's value is safe while w lives on: w was
+// made to write to &d.wbuf, the field itself, and so writes into the new
+// buffer.
+func (d *wsDeflate) trim() {
+	if d.wbuf.Cap() > maxRetainedWriteBuf {
+		d.wbuf = bytes.Buffer{}
+	}
 }
