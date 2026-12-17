@@ -631,6 +631,16 @@ Every item here lands only if interleaved runs show a clear, repeatable time win
 
 **Benchmark:** client-role `BenchmarkWSEcho`.
 
+> **Status (2026-12-17): declined (measured ceiling), not built.**
+>
+> **Benchmarks** (websocket_client_bench_test.go):
+> - New `BenchmarkWSEchoClient`: a `DialWebSocket` client against an rweb echo server, `text16` one round trip per message and `text16x64` with 64 writes then 64 reads.
+> - New `BenchmarkWSMaskKey`: one 4-byte `crypto/rand.Read`.
+>
+> **Ceiling:** over 5 runs, the mask key costs 68 ns, which is everything batching could save per frame. A message costs 20–29 µs for `text16` and 6.5–8.5 µs for `text16x64`. So the most is about 0.3 % and 1 %, far under the 5 % bar and inside the run-to-run noise (±13 % on `text16x64`).
+>
+> No implementation could clear the gate, so none was written. The review recommended dropping it in that case. Both benchmarks are kept: the client-role echo is useful on its own, and the mask-key one records the ceiling.
+
 ---
 
 ### P-07 · Request-head header dispatch & token-table validation · gate: ≥ 5% on `BenchmarkKeepAliveBrowser*`
