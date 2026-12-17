@@ -552,6 +552,24 @@ Every item here lands only if interleaved runs show a clear, repeatable time win
 
 **Benchmark:** `BenchmarkGroupMiddleware` (1 and 4 group middlewares) comparing before/after ns/op (gate) and allocs/op.
 
+> **Status (2026-12-17): declined (measured): it did not clear the gate.**
+>
+> **What was built:** the fix as specified.
+> - `context.groupChain`/`groupIndex`, reset in `Clean`.
+> - `Group.wrap` flattened the chain once and installed it per request, with a deferred restore.
+> - `Next()` stepped along it. The route handler ran with the chain cleared, so its own `Next` reached the server chain as before. Each step put the index back, so a double `Next` re-ran the rest as the closures did.
+> - The old closure construction was kept for a foreign `Context`.
+> - Group tests, `TestGroupMiddlewareStopsChain` included, passed.
+>
+> **Benchmark:** new `BenchmarkGroupMiddleware` (group_bench_test.go). It runs over a keep-alive connection, because bench_test.go names that as the yardstick and N-044 showed that cutting allocations did not move a keep-alive round trip. Medians of 10 interleaved rounds against `1155f16`:
+>
+> | case | ns/op | cpu-ns/op | allocs |
+> | --- | --- | --- | --- |
+> | mw=1 | 24642 → 25662 (+4.1 %) | +0.5 % | 5 → 3 |
+> | mw=4 | 25044 → 24992 (−0.2 %) | −3.3 % | 11 → 3 |
+>
+> Fewer allocations, no time win, which is what the review predicted. The code was reverted. The benchmark is kept, with the numbers in its comment, so a later attempt is judged on it.
+
 ---
 
 ### P-03 · Direct zero-overhead request cookie parsing · impact unproven · gate: ≥ 5% on `BenchmarkGetCookie`
