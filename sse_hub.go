@@ -244,14 +244,22 @@ func (h *SSEHub) broadcastToClients(value any) {
 // This design lets JS EventSource clients use a single `onmessage` handler
 // and JSON.parse() the data to extract the event type and payload.
 // Non-blocking: slow or full client channels are skipped (and may be evicted).
+//
+// With no client registered it returns at once, before the JSON is built:
+// an app may broadcast every change whether anyone listens or not. So a Data
+// that cannot be encoded is logged only when there was someone to send it
+// to. A client that registers while a Broadcast is under way may or may
+// not get it, as before.
 func (h *SSEHub) Broadcast(event SSEvent) {
-	// Build a JSON payload wrapping type + data for easy client-side parsing
-	payload := map[string]any{
-		"type": event.Type,
-		"data": event.Data,
+	h.mu.RLock()
+	empty := len(h.clients) == 0
+	h.mu.RUnlock()
+	if empty {
+		return
 	}
 
-	bytPayload, err := json.Marshal(payload)
+	// Build a JSON payload wrapping type + data for easy client-side parsing
+	bytPayload, err := json.Marshal(sseBroadcastPayload{Data: event.Data, Type: event.Type})
 	if err != nil {
 		// The caller's bug (Data holds something JSON cannot encode), with
 		// no error return to report it through.
@@ -271,6 +279,17 @@ func (h *SSEHub) Broadcast(event SSEvent) {
 	}
 
 	h.broadcastToClients(wrappedEvent)
+}
+
+// sseBroadcastPayload is the JSON Broadcast sends: {"data":...,"type":...}.
+// It was a map[string]any, which cost a map per broadcast and a sort of its
+// keys in json.Marshal. Data is declared first so the bytes stay the map's:
+// json.Marshal writes a map's keys sorted ("data" before "type") and a
+// struct's fields in declaration order. A parser does not care about the
+// order, but a client or test comparing strings would.
+type sseBroadcastPayload struct {
+	Data any    `json:"data"`
+	Type string `json:"type"`
 }
 
 // BroadcastRaw sends the SSEvent directly to all clients without JSON wrapping.

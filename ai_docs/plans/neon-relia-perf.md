@@ -505,6 +505,29 @@ Phase 5  Benchmark-gated                      P-02, P-03, P-06, P-07
 
 **Benchmark:** `BenchmarkSSEHubBroadcast` (0 clients and N clients).
 
+> **Status (2026-12-17): done** as specified.
+>
+> **Changes:**
+> - An empty hub is checked under `RLock` and returns early.
+> - `sseBroadcastPayload{Data any; Type string}`, with `Data` declared first. A comment explains why.
+>
+> **Side effect:** with no client registered, a `Data` that JSON cannot encode is no longer logged, since nothing is encoded. `TestSSEHubLogger` relied on that. It now asserts no line for an empty hub, then registers a client and finds the error. This is documented on `Broadcast` and in SKILL.md.
+>
+> **Tests** (sse_hub_test.go):
+> - `TestSSEHubBroadcastPayloadBytes` (guard) compares the bytes with the old `json.Marshal(map[string]any{...})` for 12 kinds of Data: nil, numbers, bool, slice, map, struct, pointer, HTML characters, quotes and `<` in Type, U+2028, `json.RawMessage`.
+> - `TestSSEHubBroadcastNoClientsNoWork` expects 0 allocations. It measured 17 before.
+>
+> **Breaks:** 4 deliberate breaks, all caught: Type declared first, no fast path, the fast path inverted, the wrong tag case.
+>
+> **Benchmark** (new `BenchmarkSSEHubBroadcast`; each client's channel is drained after every Broadcast): medians of 8 interleaved rounds against `73b631d`.
+>
+> | clients | ns/op | B/op | allocs |
+> | --- | --- | --- | --- |
+> | 0 | 891 → 14 (−98.4 %) | 960 → 0 | 19 → 0 |
+> | 1 | 941 → 643 (−31.7 %) | 960 → 496 | 19 → 12 |
+> | 10 | 1243 → 946 (−23.9 %) | 960 → 496 | 19 → 12 |
+> | 100 | 3832 → 3508 (−8.5 %) | 960 → 496 | 19 → 12 |
+
 ---
 
 ## Phase 5 — Benchmark-Gated

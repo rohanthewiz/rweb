@@ -2,6 +2,7 @@ package rweb
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -523,5 +524,86 @@ func TestSSEHubCloseConcurrent(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
+	}
+}
+
+// Broadcast's payload is the bytes it always was: json.Marshal of the map
+// {"type", "data"}, whose keys come out sorted, data first. It now marshals
+// a struct with Data declared first (P-05), which must keep those bytes for
+// every kind of Data, since a client may compare the string rather than
+// parse it.
+func TestSSEHubBroadcastPayloadBytes(t *testing.T) {
+	hub := NewSSEHub()
+	defer hub.Close()
+	ch := make(chan any, 1)
+	hub.Register(ch)
+
+	type point struct {
+		X    int    `json:"x"`
+		Name string `json:"name,omitempty"`
+	}
+	for _, ev := range []SSEvent{
+		{Type: "update", Data: "hello"},
+		{Type: "", Data: nil},
+		{Type: "n", Data: 42},
+		{Type: "f", Data: 3.5},
+		{Type: "b", Data: true},
+		{Type: "list", Data: []int{1, 2, 3}},
+		{Type: "map", Data: map[string]any{"b": 1, "a": "two"}},
+		{Type: "struct", Data: point{X: 7}},
+		{Type: "ptr", Data: &point{X: 8, Name: "p"}},
+		{Type: "html", Data: "<script>alert(1)</script> & co"},
+		{Type: `quote"type<`, Data: "ünïcödé \u2028 line"},
+		{Type: "raw", Data: json.RawMessage(`{"k": [1, 2]}`)},
+	} {
+		hub.Broadcast(ev)
+		got := (<-ch).(SSEvent).Data.(string)
+		want, err := json.Marshal(map[string]any{"type": ev.Type, "data": ev.Data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != string(want) {
+			t.Errorf("Broadcast(%q, %#v) payload\n got %s\nwant %s", ev.Type, ev.Data, got, want)
+		}
+	}
+}
+
+// With no client registered, Broadcast returns before building anything
+// (P-05): an app may broadcast on every change whether anyone listens or
+// not. It used to build a map and marshal it for nobody.
+func TestSSEHubBroadcastNoClientsNoWork(t *testing.T) {
+	hub := NewSSEHub()
+	defer hub.Close()
+	ev := SSEvent{Type: "update", Data: map[string]any{"n": 1, "s": "x"}}
+	if allocs := testing.AllocsPerRun(100, func() { hub.Broadcast(ev) }); allocs != 0 {
+		t.Errorf("%v allocations per Broadcast to an empty hub, want none", allocs)
+	}
+}
+
+// BenchmarkSSEHubBroadcast: one JSON-wrapped Broadcast to 0, 1, 10 and 100
+// clients. Every client's channel is drained after each Broadcast, so each
+// send succeeds, as with clients that keep up; the drain is the same work
+// before and after a change to Broadcast.
+func BenchmarkSSEHubBroadcast(b *testing.B) {
+	data := map[string]any{"id": 42, "status": "shipped", "items": []string{"a", "b"}}
+	for _, n := range []int{0, 1, 10, 100} {
+		b.Run(fmt.Sprintf("clients=%d", n), func(b *testing.B) {
+			hub := NewSSEHub()
+			defer hub.Close()
+			chans := make([]chan any, n)
+			for i := range chans {
+				chans[i] = make(chan any, 1)
+				hub.Register(chans[i])
+			}
+			ev := SSEvent{Type: "order", Data: data}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				hub.Broadcast(ev)
+				for _, c := range chans {
+					<-c
+				}
+			}
+		})
 	}
 }

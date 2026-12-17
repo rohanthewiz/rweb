@@ -270,7 +270,15 @@ func TestSSEHubLogger(t *testing.T) {
 	hub := NewSSEHub(SSEHubOptions{Logger: c})
 	defer hub.Close()
 
+	// With nobody registered, Broadcast returns before encoding (P-05), so
+	// there is nothing to log yet.
 	hub.Broadcast(SSEvent{Type: "t", Data: make(chan int)}) // JSON cannot encode a chan
+	if n := len(c.levels()); n != 0 {
+		t.Errorf("empty hub logged lines, want none:\n%s", c)
+	}
+
+	hub.Register(make(chan any, 1))
+	hub.Broadcast(SSEvent{Type: "t", Data: make(chan int)})
 	l := c.mustFind(t, "error", "SSEHub broadcast event not sent")
 	if l.kv["type"] != "t" {
 		t.Errorf("line fields = %v", l.kv)

@@ -984,7 +984,10 @@ s.Get("/logs/stream", hub.Handler(s))
 
 // Broadcast from anywhere — e.g., a log ingestion goroutine.
 // Broadcast() JSON-wraps {type, data} and sends as a "message" SSE event,
-// so JS clients use a single onmessage handler + JSON.parse().
+// so JS clients use a single onmessage handler + JSON.parse(). The payload
+// is {"data":...,"type":...} (data first). With no client connected it
+// returns at once, encoding nothing (v0.5.1+): broadcasting every change is
+// cheap, and an unencodable Data is logged only when someone was listening.
 hub.Broadcast(rweb.SSEvent{
     Type: "log",
     Data: "2026-02-21 10:05:32 [INFO] User logged in",
