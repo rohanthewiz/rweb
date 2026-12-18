@@ -830,6 +830,10 @@ api := s.Group("/api", rweb.MaxBody(1<<20))         // per-group cap, 413 over i
   body** (`if err := ctx.Request().BodyErr(); err != nil { return err }`); the returned error
   is not sent to the error handler. A handler given an empty body that never checks is logged
   as a warning naming its route.
+- Middleware around a `Proxy` route, after `ctx.Next()`: a body the proxy streamed upstream
+  (over 256 KB) is not readable there. `Body()` is nil; `BodyErr()`, `BodyReader()`'s `Read`
+  and the multipart accessors give `rweb.ErrBodyProxied`; form values are `""`. Returning that
+  error keeps the upstream's response. A buffered (≤ 256 KB) body reads as usual.
 - An unread remainder is drained after the handler when small (≤ 256 KB within 1 s), keeping
   the connection; otherwise the response carries `Connection: close`. `100 Continue` is sent
   only when something reads the body.
@@ -1598,6 +1602,8 @@ From v0.3.0:
   it chunked), with the client's `Expect: 100-continue` passed on. An upstream that answers
   before reading the whole upload has its answer relayed and the client's connection closed.
   Streamed requests are not retried on a stale upstream connection (a 502); buffered ones are.
+  Middleware around the route cannot read a streamed body after `ctx.Next()`
+  (`rweb.ErrBodyProxied`; see Request Bodies).
 - **Hop-by-hop headers are dropped both ways**: `Connection` and every header it names,
   `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`,
   `Proxy-Authenticate`, `Proxy-Authorization`; also the request's `Expect` (rweb already

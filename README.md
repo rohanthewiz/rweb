@@ -393,6 +393,12 @@ api := s.Group("/api", rweb.MaxBody(1<<20))
 
   A handler that was handed an empty body this way and never checked `BodyErr` is logged as a
   warning with its route; otherwise the failure is a debug line.
+- **Middleware around a `Proxy` route** that asks for the body after `ctx.Next()` gets it only
+  if the proxy buffered it (up to 256 KB). A larger body was streamed to the upstream as it
+  arrived and may still be on its way, so `Body()` returns nil, `BodyErr()`, `BodyReader()`'s
+  `Read` and the multipart accessors return `rweb.ErrBodyProxied`, and form values are `""`.
+  Returning that error keeps the upstream's response (no error page). `ctx.GetConn()` still
+  returns the connection, for its address; reading from it would take the upload's bytes.
 - **What a handler leaves unread** is drained after it returns if it is small (up to 256 KB
   arriving within 1 s), and the connection is kept. Otherwise the response is sent with
   `Connection: close`. A client that sent `Expect: 100-continue` is only told to send the body

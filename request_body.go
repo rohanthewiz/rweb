@@ -97,6 +97,69 @@ import (
 // handler knew or never looked, so it is a Debug line, like the refusals
 // serveConn writes before a handler runs.
 
+// A body Proxy is streaming upstream (N-090).
+//
+// Proxy sends a body over 256 KB to its upstream as it arrives: the
+// Transport reads it off the client's connection on a goroutine of its own
+// (proxyRequestBody, proxy.go), and may go on doing so after client.Do has
+// returned, while the upstream's answer is relayed. For that window the body's
+// reading state (lazyBody, the bufio.Reader, the connection's reads) is
+// leased to that goroutine (lazyBody.lease), and the server takes it back
+// only after the chain: settleBody when the upload is done, endBodyLease
+// after the response when it is not.
+//
+//	Proxy's handler                    middleware around the route
+//	───────────────                    ───────────────────────────
+//	lease = proxyRequestBody           err := ctx.Next()
+//	client.Do … returns                  │ the lease is held from here
+//	Stream(resp.Body)                    ▼ to the end of the chain
+//	return ─────────────────────────►  Body(), BodyErr(), form accessors:
+//	                                     answered from the lease alone
+//	settleBody / endBodyLease ◄──────  return err
+//
+// A middleware's code after ctx.Next() runs inside that window, so the
+// accessors answer without touching the body:
+//
+//	accessor                              while the lease is held
+//	────────                              ───────────────────────
+//	Body                                  nil
+//	BodyErr, BodyReader().Read            ErrBodyProxied
+//	ParseMultipartForm, GetFormFile(s)    ErrBodyProxied
+//	GetPostValue, PostArgs, FormValue     "" / no args
+//	GetConn                               the conn, the body left as it is
+//
+// (UpgradeWebSocket never gets this far: a handshake's body is never
+// streamed, Proxy buffers it whole, so a request under a lease is not one
+// and the upgrade fails first with ErrWebSocketNotUpgraded.)
+//
+// Design choice: the answer is the same whether or not the Transport has
+// read the whole upload by then (lease.finished()). Reading it there would
+// order the two goroutines (finished takes the lease's mutex), but the
+// answer would then turn on a race between the upstream and the
+// middleware, and the most a finished lease could give is what was left in
+// memory (a chunked body's first 256 KB, nothing of a sized one): never the
+// body. The body went upstream; that is what the middleware is told, every
+// time. lazyBody.lease is written only on the handler goroutine (set in
+// Proxy, cleared by endBodyLease), so checking it is not itself a race.
+//
+// Design choice: ErrBodyProxied from BodyErr, rather than nil. Body() and the
+// form accessors have no error result, and nil from BodyErr beside a nil
+// Body() reads as "no body": an audit middleware would record an empty
+// upload. Returning the error from a handler is safe: handleRequest sends
+// the upstream's answer and skips the error handler, as it does for a body
+// that failed (where the server answers instead), so the documented
+// "Body, then return BodyErr's error" pattern does not turn an upload that
+// went through into a 500.
+//
+// Design choice: GetConn does not end the lease. It is the one accessor
+// with no error result that must return something usable, and its common
+// use after a Proxy is the peer's address; ending the lease would cut a
+// full-duplex upload off for that. Its usual first step, reading the rest
+// of the body so the conn is handed over at the next request, cannot be
+// done here (the bytes are the Transport's), so it is skipped: a caller
+// reading the conn under a lease meets the body's bytes, as the Transport
+// does.
+
 // ErrBodyTooLarge is the error a body read returns when the body is larger
 // than the cap in force: ServerOptions.MaxRequestBodySize, or a lower one set
 // by MaxBody. The request is answered 413 and the connection closed.
@@ -107,6 +170,16 @@ var ErrBodyTooLarge = errors.New("rweb: request body too large")
 // on (it drains or drops what is left), and the connection's next bytes are
 // another request's.
 var ErrBodyReadAfterHandler = errors.New("rweb: request body read after its handler returned")
+
+// ErrBodyProxied is what BodyErr, a BodyReader's Read and the multipart
+// accessors return, and why Body returns nil, in a middleware around a Proxy
+// route that asks for the request body after ctx.Next(), when the proxy
+// streamed it (a body over 256 KB): the body went upstream as it arrived,
+// and its reading state is the Transport's goroutine's until the server
+// takes it back after the chain. Returned from a handler it is not passed to
+// the error handler, and the upstream's answer is sent: the upload did go
+// through. See "A body Proxy is streaming upstream" above.
+var ErrBodyProxied = errors.New("rweb: request body was streamed upstream by Proxy and cannot be read here")
 
 // errBodyAbandoned marks a body the server stopped reading on its own
 // account, with nothing wrong on the client's side: the after-handler drain
@@ -221,8 +294,17 @@ type lazyBody struct {
 	// lease is set while Proxy's upstream request is reading the body from
 	// another goroutine (proxyRequestBody, proxy.go). While it is set, the
 	// fields above belong to that goroutine and are only looked at through
-	// the lease.
+	// the lease; the handler-side accessors check it first (bodyLeased).
+	// The field itself is the handler goroutine's: set in Proxy, cleared
+	// by endBodyLease.
 	lease *proxyRequestBody
+}
+
+// bodyLeased reports whether Proxy's upstream request holds the body (see
+// "A body Proxy is streaming upstream" above): the accessors then answer
+// from this alone and touch nothing else of the body's state.
+func (req *request) bodyLeased() bool {
+	return req.lazy.lease != nil
 }
 
 // bodyComplete reports whether nothing of the body is left on the
@@ -422,6 +504,12 @@ func (req *request) bufferBody() error {
 // took earlier.
 func (req *request) bufferBodyUpTo(limit int64) (complete bool, err error) {
 	lb := &req.lazy
+	// Proxy's upstream request holds the body: not a byte of it is ours to
+	// read (GetConn reaches this way; Body has its own check first). Proxy's
+	// own calls come before it sets the lease.
+	if lb.lease != nil {
+		return false, ErrBodyProxied
+	}
 	for {
 		if req.bodyComplete() {
 			req.logBufferedBody()
@@ -508,7 +596,17 @@ func (req *request) logBufferedBody() {
 // could take for the whole. BodyErr then says why. The server answers such a
 // request itself (400, 408, 413) and closes the connection, so the handler
 // only has to stop: check BodyErr before acting on the body.
+//
+// In a middleware around a Proxy route, after ctx.Next(), Body returns nil
+// when the proxy streamed the body upstream (over 256 KB): BodyErr is then
+// ErrBodyProxied. A body the proxy buffered is still returned whole.
 func (req *request) Body() []byte {
+	if req.bodyLeased() {
+		// Not marked unseen: that flag is the body's state, which is the
+		// Transport goroutine's now, and it only decides the level of a
+		// refusal's log line, which a leased body never gets.
+		return nil
+	}
 	if err := req.bufferBody(); err != nil {
 		req.lazy.unseen = true // an empty result with no error beside it
 		return nil
@@ -530,7 +628,15 @@ func (req *request) Body() []byte {
 // leaving). Returning it from the handler is enough: the server answers the
 // request with the matching status in any case, and does not send the error
 // to the error handler.
+//
+// In a middleware around a Proxy route, after ctx.Next(), it returns
+// ErrBodyProxied for a body the proxy streamed upstream: Body() returned nil
+// because the body went to the upstream, not because there was none.
+// Returning that error is safe too: the upstream's answer is sent.
 func (req *request) BodyErr() error {
+	if req.bodyLeased() {
+		return ErrBodyProxied
+	}
 	if !req.bodyFailed() {
 		return nil
 	}
@@ -561,7 +667,8 @@ func (req *request) BodyErr() error {
 //
 // The reader must be used on the handler's goroutine and not after the
 // handler returns (ErrBodyReadAfterHandler). What a handler leaves unread
-// is drained or dropped by the server.
+// is drained or dropped by the server. In a middleware around a Proxy route
+// that streamed the body upstream, Read returns ErrBodyProxied.
 func (req *request) BodyReader() io.Reader {
 	return &bodyHandle{req: req, gen: req.bodyGen}
 }
@@ -582,6 +689,13 @@ func (h *bodyHandle) Read(p []byte) (int, error) {
 	req := h.req
 	if h.gen != req.bodyGen {
 		return 0, ErrBodyReadAfterHandler
+	}
+	// Ahead of the replay of request.body too: under a lease that holds
+	// at most a chunked body's first 256 KB, already sent upstream, and a
+	// stream that gave those bytes and then failed would only be telling
+	// the reader something it could not use.
+	if req.bodyLeased() {
+		return 0, ErrBodyProxied
 	}
 	if len(p) == 0 {
 		return 0, nil

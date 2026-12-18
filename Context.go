@@ -1072,6 +1072,14 @@ func (ctx *context) IsWebSocketUpgrade() bool {
 // request, as it was when bodies were read before the handler ran. If that
 // read fails the connection is returned all the same; the server refuses
 // the request and closes it once the handler returns.
+//
+// In a middleware around a Proxy route that is streaming the body upstream
+// (after ctx.Next(), a body over 256 KB), the body is the Transport's and is
+// not read (bufferBody returns ErrBodyProxied at once): the connection is
+// returned with the upload still going through it, and is closed after the
+// response if the upload has not finished. Reading from it then meets the
+// body's bytes; its address and the like are fine. See "A body Proxy is
+// streaming upstream" in request_body.go for why the upload is not stopped.
 func (ctx *context) GetConn() net.Conn {
 	_ = ctx.request.bufferBody()
 	ctx.request.releaseConn()

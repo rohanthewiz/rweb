@@ -3008,6 +3008,19 @@ func (s *Server) handleRequest(ctx *context, method string, url string, respWrit
 		// line would blame the application for a client's broken upload.
 		// (With a lease the body state is not readable here; Proxy ends
 		// its lease itself before returning an error.)
+	case err != nil && ctx.request.lazy.lease != nil && errors.Is(err, ErrBodyProxied):
+		// A middleware around a Proxy route asked for the body after the
+		// proxy had streamed it upstream, and passed BodyErr's (or a
+		// BodyReader's, or the multipart parse's) ErrBodyProxied on, as
+		// the documented Body-then-BodyErr pattern does. The upload went
+		// through, so the upstream's answer is what the client needs: an
+		// error page in its place would report a failure that did not
+		// happen, and the error log would blame the application for the
+		// order a middleware runs in. Debug only, as the refusals are.
+		if s.options.Debug {
+			s.log.Debug("rweb: handler returned ErrBodyProxied; the upstream's response is sent",
+				"method", ctx.request.method, "path", ctx.request.path)
+		}
 	case err != nil:
 		// An error response replaces a stream the handler attached before
 		// failing (rweb.Stream, SendFile). The error handler writes its

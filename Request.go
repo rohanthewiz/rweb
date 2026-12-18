@@ -58,9 +58,11 @@ type ItfRequest interface {
 	// itself. See request_body.go.
 	Body() []byte
 	// BodyErr reports why the request body could not be read (malformed,
-	// over the cap, timed out, client gone), or nil. Check it after Body,
-	// GetPostValue or FormValue before acting on what they returned: those
-	// have no error result and return empty for a body that did not arrive.
+	// over the cap, timed out, client gone; ErrBodyProxied in middleware
+	// around a Proxy route that streamed it upstream), or nil. Check it
+	// after Body, GetPostValue or FormValue before acting on what they
+	// returned: those have no error result and return empty for a body
+	// that did not arrive.
 	BodyErr() error
 	// BodyReader returns the request body as a stream, read from the
 	// connection as the handler reads it, so an upload need not be held in
@@ -523,6 +525,13 @@ func (req *request) ParseMultipartForm() error {
 	// is consumed by this, so a Body() call after the parse returns only
 	// what Body() had buffered before it (nothing, usually). A body that
 	// cannot be read surfaces as ReadForm's error, cached like any other.
+	//
+	// A body Proxy streamed upstream (request_body.go) is refused here,
+	// before a reader is made: ReadForm would fail on BodyReader's
+	// ErrBodyProxied as well, but returns it wrapped in its own words.
+	if req.bodyLeased() {
+		return ErrBodyProxied
+	}
 	reader := multipart.NewReader(req.BodyReader(), boundary)
 	form, err := reader.ReadForm(maxMem)
 	if err != nil {
@@ -613,8 +622,10 @@ func (req *request) FormValue(key string) string {
 			// A form that does not parse reads as "no such value", as it
 			// always has. So does a body that did not arrive, but that
 			// one is noted, as for Body(): the handler has been given an
-			// empty value with no error beside it (see BodyErr).
-			if req.bodyFailed() {
+			// empty value with no error beside it (see BodyErr). Not under
+			// a Proxy lease: the body's state is not the handler's to read
+			// then (request_body.go), and BodyErr says ErrBodyProxied.
+			if !req.bodyLeased() && req.bodyFailed() {
 				req.lazy.unseen = true
 			}
 			return ""
